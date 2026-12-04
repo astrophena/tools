@@ -8,6 +8,7 @@ package bot
 import (
 	"cmp"
 	"context"
+	"crypto/subtle"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -48,14 +49,15 @@ var (
 	defaultErrorTemplate string
 	//go:embed lib/*.star
 	libRawFS embed.FS
-	libFS    = must(fs.Sub(libRawFS, "lib"))
+	libFS    fs.FS
 )
 
-func must[T any](val T, err error) T {
+func init() {
+	var err error
+	libFS, err = fs.Sub(libRawFS, "lib")
 	if err != nil {
 		panic(err)
 	}
-	return val
 }
 
 // Bot serves Telegram updates using the currently loaded Starlark code.
@@ -88,7 +90,7 @@ type Opts struct {
 	HTTPClient *http.Client
 	// LLMClient is the client for interacting with an OpenAI-compatible LLM API.
 	LLMClient *llm.Client
-	// LLMUsagePath stores the llm module’s token counts.
+	// LLMUsagePath stores the llm module's token counts.
 	LLMUsagePath string
 	// KVCache is the key-value cache for Starlark.
 	KVCache *starlarkstruct.Module
@@ -164,7 +166,7 @@ func (b *Bot) Load(ctx context.Context, files map[string]string) error {
 
 // HandleTelegramWebhook handles a Telegram webhook request.
 func (b *Bot) HandleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
-	if r.Header.Get("X-Telegram-Bot-Api-Secret-Token") != b.opts.Secret {
+	if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Telegram-Bot-Api-Secret-Token")), []byte(b.opts.Secret)) != 1 {
 		web.RespondJSONError(w, r, web.ErrNotFound)
 		return
 	}
@@ -196,11 +198,11 @@ func (b *Bot) HandleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	web.RespondJSON(w, ok)
+	web.RespondJSON(w, statusResponse{Status: "ok"})
 }
 
-var ok = map[string]string{
-	"status": "ok",
+type statusResponse struct {
+	Status string `json:"status"`
 }
 
 func (b *Bot) lookupChatID(update map[string]any) int64 {
@@ -214,13 +216,7 @@ func (b *Bot) lookupChatID(update map[string]any) int64 {
 		return b.opts.Owner
 	}
 
-	id, ok := chat["id"].(int64)
-	if ok {
-		return id
-	}
-
-	fid, ok := chat["id"].(float64)
-	if ok {
+	if fid, ok := chat["id"].(float64); ok {
 		return int64(fid)
 	}
 
@@ -239,7 +235,7 @@ type message struct {
 
 func (b *Bot) reportError(ctx context.Context, tmpl string, chatID int64, w http.ResponseWriter, err error) {
 	errMsg := err.Error()
-	if evalErr, ok := err.(*starlark.EvalError); ok {
+	if evalErr, ok := errors.AsType[*starlark.EvalError](err); ok {
 		errMsg = evalErr.Backtrace()
 	}
 	if b.opts.Scrubber != nil {
@@ -266,8 +262,12 @@ func (b *Bot) reportError(ctx context.Context, tmpl string, chatID int64, w http
 		Scrubber: b.opts.Scrubber,
 	})
 	if sendErr != nil {
-		b.opts.Logger.Error("reporting an error failed", "err", err, "bot_owner", b.opts.Owner, "send_err", sendErr)
+		b.opts.Logger.Error("reporting an error failed",
+			slog.Any("err", err),
+			slog.Int64("chat_id", chatID),
+			slog.Any("send_err", sendErr),
+		)
 	}
 
-	web.RespondJSON(w, ok)
+	web.RespondJSON(w, statusResponse{Status: "ok"})
 }

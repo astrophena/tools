@@ -16,57 +16,19 @@ Minimal bot:
     def start(message, args):
         tg.reply(message, "Hello!")
 
-    def echo(message, args):
-        tg.reply(message, args)
-
     bot.command("/start", "Start the bot.", start, allow_unauthorized=True)
-    bot.command("/echo", "Echo text.", echo, require_args=True, usage="/echo text")
-
-    def fallback(message):
-        tg.reply(message, "I only understand commands.")
 
     def handle(update):
-        bot.handle(update, fallback=fallback)
+        bot.handle(update)
 
     def on_load():
         bot.set_commands()
 
-Typical group-aware bot:
-
-    bot = tgbot.new(
-        allowed_chats=[config.owner_id, -100123456789],
-        group_mode="addressed_only",
-        leave_unauthorized_groups=True,
-        unauthorized_forward_to=config.owner_id,
-        unauthorized_forward_ack="Forwarded to the owner.",
-        unauthorized_command_texts={
-            "/start": "Send a message and I will forward it to the owner.",
-        },
-        unknown_command_text="Unknown command.",
-        empty_args_text="This command requires arguments.",
-        usage_text="Usage: {}",
-    )
-
 With `group_mode="addressed_only"`, non-command group messages are handled only
-when they mention `@{config.bot_username}` or reply to a message sent by the
-bot. Commands still work directly from Telegram's command UI. For ordinary
-private chats, every text or caption message is considered addressed to the bot.
-
-`bot.handle` accepts three optional callbacks:
-
-  - `before_message(message)`: runs after coarse filtering but before
-    authorization and command dispatch. Use it for caching chat/user metadata
-    only for messages on the bot's handling path.
-  - `forwarded_handler(message) -> bool`: runs after authorization and before
-    command dispatch. Return True to consume the forwarded message.
-  - `fallback(message)`: runs for non-command messages that were not consumed
-    by earlier policy or callbacks.
-
-Command handlers receive `(message, args)`. `args` is the remaining text after
-the leading command token, already stripped of surrounding whitespace. If a
-command was registered with `require_args=True` and `args` is empty, the router
-sends either `usage_text.format(usage)` or `empty_args_text` instead of calling
-the command handler.
+when they mention `@{config.bot_username}` or reply to the bot.
+`bot.handle` accepts optional `before_message(message)`,
+`forwarded_handler(message) -> bool`, and `fallback(message)` callbacks.
+Command handlers receive `(message, args)`.
 """
 
 load("@starlet//tg.star", "tg")
@@ -83,13 +45,7 @@ def _new(
     empty_args_text="This command requires arguments.",
     usage_text="Usage: {}",
 ):
-    """Creates a Telegram bot router.
-
-    The returned module stores command registrations in a private dictionary and
-    exposes a small routing surface: register commands, handle updates, and
-    publish Telegram command menus. Application code remains responsible for
-    command bodies and any non-command fallback behavior.
-    """
+    """Creates a Telegram bot router."""
     if allowed_chats == None:
         allowed_chats = []
     if unauthorized_command_texts == None:
@@ -105,30 +61,20 @@ def _new(
         require_args=False,
         usage="",
     ):
-        """Registers one bot command.
-
-        Commands are keyed by their slash form, for example `/start`. The
-        router accepts Telegram's group form (`/start@botname`) while preserving
-        whether the command was addressed to this bot.
-        """
+        """Registers a bot command (for example `/start`)."""
         if not name.startswith("/"):
             fail("command name must start with /")
-        commands[name] = {
-            "name": name,
-            "description": description,
-            "action": action,
-            "allow_unauthorized": allow_unauthorized,
-            "require_args": require_args,
-            "usage": usage,
-        }
+        commands[name] = struct(
+            name=name,
+            description=description,
+            action=action,
+            allow_unauthorized=allow_unauthorized,
+            require_args=require_args,
+            usage=usage,
+        )
 
     def handle(update, fallback=None, before_message=None, forwarded_handler=None):
-        """Handles one Telegram update dictionary.
-
-        Starlet passes raw Telegram updates to user code. This helper currently
-        routes `message` updates and logs every other shape so new Telegram
-        update types remain visible during development.
-        """
+        """Routes a Telegram update dictionary."""
         if "message" in update:
             return handle_message(
                 update["message"],
@@ -142,16 +88,7 @@ def _new(
     def handle_message(
         message, fallback=None, before_message=None, forwarded_handler=None
     ):
-        """Handles one Telegram message.
-
-        The ordering here:
-        1. leave unauthorized groups before doing any message-specific work;
-        2. drop unsupported message shapes and ignored group chatter;
-        3. let the application cache context for messages on the handling path;
-        4. enforce private-chat authorization;
-        5. allow application-specific forwarded-message handling;
-        6. dispatch commands before falling back to normal message handling.
-        """
+        """Handles a Telegram message."""
         chat_id = tg.chat_id(message)
 
         if (
@@ -179,7 +116,7 @@ def _new(
             if forwarded_handler(message):
                 return True
 
-        message = _strip_bot_mention(message, bot_username=config.bot_username)
+        message = _strip_bot_mention(message)
         if dispatch_command(message):
             return True
 
@@ -193,49 +130,38 @@ def _new(
         return chat_id in allowed_chats
 
     def should_ignore_group_message(message):
-        """Returns whether a group message should be ignored by policy."""
-        if group_mode == "all":
-            return False
-        if not _is_group_chat(message):
+        if group_mode == "all" or not _is_group_chat(message):
             return False
         if group_mode == "commands_only":
-            return not _is_command(message, bot_username=config.bot_username)
+            return not _is_command(message)
         if group_mode == "addressed_only":
-            if _is_command(message, bot_username=config.bot_username):
-                return False
-            return not _is_addressed_to_bot(
-                message,
-                bot_id=config.bot_id,
-                bot_username=config.bot_username,
-            )
+            return not _is_command(message) and not _is_addressed_to_bot(message)
         fail("unknown group mode: {}".format(group_mode))
 
-    def handle_unauthorized_message(message):
-        """Handles messages from chats that are not in `allowed_chats`.
+    def run_command(message, cmd, args):
+        if cmd.require_args and args == "":
+            tg.reply(message, command_usage_text(cmd))
+            return
+        cmd.action(message, args)
 
-        Unauthorized commands explicitly marked `allow_unauthorized` still run.
-        Everything else is either forwarded to the configured owner chat or
-        left unhandled, depending on `unauthorized_forward_to`.
-        """
+    def handle_unauthorized_message(message):
         chat_id = tg.chat_id(message)
         if is_allowed_chat(chat_id):
             return False
 
         set_commands_for_chat([], chat_id)
 
-        command = _parse_command(message, bot_username=config.bot_username)
-        if command != None and not command.is_for_this_bot:
+        parsed = _parse_command(message)
+        if parsed != None and not parsed.is_for_this_bot:
             return True
 
-        route = resolve_command_route(command)
-        if route != None and route.allow_unauthorized:
-            text = unauthorized_command_texts.get(route.name)
+        cmd = commands.get(parsed.name) if parsed != None else None
+        if cmd != None and cmd.allow_unauthorized:
+            text = unauthorized_command_texts.get(cmd.name)
             if text != None:
                 tg.reply(message, text)
-            elif route.require_args and route.args == "":
-                tg.reply(message, command_usage_text(route))
             else:
-                route.action(message, route.args)
+                run_command(message, cmd, parsed.args)
             return True
 
         if unauthorized_forward_to != None:
@@ -248,64 +174,31 @@ def _new(
         return False
 
     def dispatch_command(message):
-        """Dispatches a Telegram command if the message starts with one.
-
-        Commands addressed to a different bot are consumed silently. Unknown
-        commands addressed to this bot are consumed with `unknown_command_text`.
-        Non-command messages return False so fallback handling can run.
-        """
-        command = _parse_command(message, bot_username=config.bot_username)
-        if command != None and not command.is_for_this_bot:
-            return True
-
-        route = resolve_command_route(command)
-        if route == None:
-            if command != None:
-                tg.reply(message, unknown_command_text)
-                return True
+        """Dispatches a leading Telegram command, if present."""
+        parsed = _parse_command(message)
+        if parsed == None:
             return False
-
-        if route.require_args and route.args == "":
-            tg.reply(message, command_usage_text(route))
+        if not parsed.is_for_this_bot:
             return True
 
-        route.action(message, route.args)
+        cmd = commands.get(parsed.name)
+        if cmd == None:
+            tg.reply(message, unknown_command_text)
+            return True
+
+        run_command(message, cmd, parsed.args)
         return True
 
-    def resolve_command_route(command):
-        """Combines parsed command data with registered command metadata."""
-        if command == None:
-            return None
-
-        entry = commands.get(command.name)
-        if entry == None:
-            return None
-
-        return struct(
-            name=entry["name"],
-            description=entry["description"],
-            action=entry["action"],
-            allow_unauthorized=entry["allow_unauthorized"],
-            require_args=entry["require_args"],
-            usage=entry["usage"],
-            args=command.args,
-        )
-
-    def command_usage_text(route):
-        """Builds the validation message for commands requiring arguments."""
-        if route.usage != "":
-            return usage_text.format(route.usage)
+    def command_usage_text(cmd):
+        if cmd.usage != "":
+            return usage_text.format(cmd.usage)
         return empty_args_text
 
     def command_names():
-        """Returns command names sorted for stable Telegram menu updates."""
-        names = []
-        for name in commands:
-            names.append(name)
-        return sorted(names)
+        return sorted(commands)
 
     def set_commands(chats=None):
-        """Publishes the registered command menu to every supplied chat."""
+        """Publishes registered commands to each chat."""
         if chats == None:
             chats = allowed_chats
 
@@ -314,16 +207,14 @@ def _new(
             set_commands_for_chat(names, chat_id)
 
     def set_commands_for_chat(names, chat_id):
-        """Publishes an explicit command-name list for one Telegram chat."""
-        payload = []
-        for name in names:
-            payload.append(
-                {
-                    "command": name.lstrip("/"),
-                    "description": commands[name]["description"],
-                }
-            )
-
+        """Publishes the given commands for a Telegram chat."""
+        payload = [
+            {
+                "command": name.lstrip("/"),
+                "description": commands[name].description,
+            }
+            for name in names
+        ]
         tg.call(
             method="setMyCommands",
             args={
@@ -349,37 +240,22 @@ def _new(
 
 
 def _command_entities(message):
-    """Returns the entity array corresponding to the message text field.
-
-    Telegram keeps plain text entities in `entities` and caption entities in
-    `caption_entities`. Command parsing should not need to know which field the
-    user sent.
-    """
     if "text" in message:
         return message.get("entities", [])
-    elif "caption" in message:
+    if "caption" in message:
         return message.get("caption_entities", [])
     return []
 
 
-def _parse_command_name(token, bot_username=""):
-    """Splits `/command` or `/command@botname` into name and target status."""
+def _parse_command_name(token):
     parts = token.split("@", 1)
-    name = parts[0]
     if len(parts) == 1:
-        return name, True
-
-    target_username = parts[1]
-    return name, target_username == bot_username
+        return parts[0], True
+    return parts[0], parts[1] == config.bot_username
 
 
-def _parse_command(message, bot_username=""):
-    """Parses the leading Telegram bot command from a message.
-
-    Telegram command semantics are entity-based, not just text-prefix based. A
-    slash in ordinary text should not be treated as a command unless Telegram
-    marked the first entity at offset zero as `bot_command`.
-    """
+def _parse_command(message):
+    """Parses a leading Telegram bot_command entity from message."""
     entities = _command_entities(message)
     if len(entities) == 0:
         return None
@@ -389,10 +265,8 @@ def _parse_command(message, bot_username=""):
         return None
 
     msg_text = _text(message)
-    offset = entity["offset"]
-    end = offset + entity["length"]
-    token = msg_text[offset:end]
-    name, is_for_this_bot = _parse_command_name(token, bot_username=bot_username)
+    end = entity["length"]
+    name, is_for_this_bot = _parse_command_name(msg_text[:end])
 
     return struct(
         name=name,
@@ -401,22 +275,20 @@ def _parse_command(message, bot_username=""):
     )
 
 
-def _is_command(message, bot_username=""):
-    command = _parse_command(message, bot_username=bot_username)
-    return command != None and command.is_for_this_bot
+def _is_command(message):
+    parsed = _parse_command(message)
+    return parsed != None and parsed.is_for_this_bot
 
 
 def _text_field(message):
-    """Returns the field that contains user-visible text, if any."""
     if "text" in message:
         return "text"
-    elif "caption" in message:
+    if "caption" in message:
         return "caption"
     return ""
 
 
 def _text(message):
-    """Returns message text or caption, failing on non-text messages."""
     field = _text_field(message)
     if field == "":
         fail("message has no text or caption")
@@ -435,53 +307,45 @@ def _is_forwarded_message(message):
     return "forward_from" in message
 
 
-def _is_reply_to_bot(message, bot_id=0):
-    """Reports whether the message replies to a message sent by this bot."""
+def _is_reply_to_bot(message):
     return (
         "reply_to_message" in message
         and "from" in message["reply_to_message"]
-        and message["reply_to_message"]["from"]["id"] == bot_id
+        and message["reply_to_message"]["from"]["id"] == config.bot_id
     )
 
 
-def _contains_bot_mention(message, bot_username=""):
-    """
-    Reports whether the message text contains this bot's username mention.
-    """
-    if bot_username == "" or not _has_text(message):
+def _contains_bot_mention(message):
+    if config.bot_username == "":
         return False
-    return "@" + bot_username in _text(message)
+    field = _text_field(message)
+    return field != "" and "@" + config.bot_username in message[field]
 
 
-def _is_addressed_to_bot(message, bot_id=0, bot_username=""):
-    return _is_reply_to_bot(message, bot_id=bot_id) or _contains_bot_mention(
-        message,
-        bot_username=bot_username,
-    )
+def _is_addressed_to_bot(message):
+    return _is_reply_to_bot(message) or _contains_bot_mention(message)
 
 
-def _strip_bot_mention(message, bot_username=""):
-    """Removes this bot's textual mention from group messages.
-
-    The function mutates the message dictionary, matching the common routing
-    use case where downstream command or fallback handlers should see the
-    user's prompt without the address marker.
-    """
-    if bot_username == "" or "chat" not in message or not _is_group_chat(message):
+def _strip_bot_mention(message):
+    """Removes this bot's @mention from group message text in place."""
+    if (
+        config.bot_username == ""
+        or "chat" not in message
+        or not _is_group_chat(message)
+    ):
         return message
 
     field = _text_field(message)
     if field == "":
         return message
 
-    mention = "@" + bot_username
+    mention = "@" + config.bot_username
     if mention in message[field]:
         message[field] = message[field].replace(mention, "").strip()
     return message
 
 
 def _normalize_chat(chat):
-    """Returns a compact chat record suitable for prompts, logs, and caches."""
     return {
         "id": chat["id"],
         "type": chat.get("type", ""),
@@ -492,7 +356,6 @@ def _normalize_chat(chat):
 
 
 def _normalize_user(user):
-    """Returns a compact user record suitable for prompts, logs, and caches."""
     return {
         "id": user["id"],
         "first_name": user.get("first_name", ""),
@@ -530,52 +393,24 @@ def _format_username(info):
     return "@" + username
 
 
-def _contains_bot_mention_for_config(message):
-    return _contains_bot_mention(message, bot_username=config.bot_username)
-
-
-def _is_addressed_to_bot_for_config(message):
-    return _is_addressed_to_bot(
-        message,
-        bot_id=config.bot_id,
-        bot_username=config.bot_username,
-    )
-
-
-def _is_command_for_config(message):
-    return _is_command(message, bot_username=config.bot_username)
-
-
-def _is_reply_to_bot_for_config(message):
-    return _is_reply_to_bot(message, bot_id=config.bot_id)
-
-
-def _parse_command_for_config(message):
-    return _parse_command(message, bot_username=config.bot_username)
-
-
-def _strip_bot_mention_for_config(message):
-    return _strip_bot_mention(message, bot_username=config.bot_username)
-
-
 tgbot = module(
     "tgbot",
     command_entities=_command_entities,
-    contains_bot_mention=_contains_bot_mention_for_config,
+    contains_bot_mention=_contains_bot_mention,
     describe_chat=_describe_chat,
     describe_user=_describe_user,
     format_username=_format_username,
     has_text=_has_text,
-    is_addressed_to_bot=_is_addressed_to_bot_for_config,
-    is_command=_is_command_for_config,
+    is_addressed_to_bot=_is_addressed_to_bot,
+    is_command=_is_command,
     is_forwarded_message=_is_forwarded_message,
     is_group_chat=_is_group_chat,
-    is_reply_to_bot=_is_reply_to_bot_for_config,
+    is_reply_to_bot=_is_reply_to_bot,
     new=_new,
     normalize_chat=_normalize_chat,
     normalize_user=_normalize_user,
-    parse_command=_parse_command_for_config,
-    strip_bot_mention=_strip_bot_mention_for_config,
+    parse_command=_parse_command,
+    strip_bot_mention=_strip_bot_mention,
     text=_text,
     text_field=_text_field,
 )

@@ -6,7 +6,7 @@ def handle(update):
     chat_id = update["message"]["chat"]["id"]
     conv = convcache.get(chat_id)
     if conv == None:
-        fail("conv must be None")
+        fail("conv must not be None")
     convcache.append(chat_id, "user", "testing!")
     conv2 = convcache.get(chat_id)
     if len(conv2) != 1:

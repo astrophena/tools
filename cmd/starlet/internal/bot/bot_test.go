@@ -41,39 +41,35 @@ func TestHandleTelegramWebhook(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-
 		if len(ar.Files) == 0 || ar.Files[0].Name != "bot.star" {
 			t.Fatalf("%s txtar should contain at least one file: bot.star", match)
 		}
 
-		var upd json.RawMessage
-
 		comment := strings.TrimSuffix(string(ar.Comment), "\n")
-		if !strings.HasPrefix(comment, "update: ") {
+		file, ok := strings.CutPrefix(comment, "update: ")
+		if !ok {
 			t.Fatalf("%s txtar should have a comment containing the \"update: \" string", match)
 		}
-		file := strings.TrimPrefix(comment, "update: ")
-		b, err := os.ReadFile(filepath.Join("testdata", "updates", file+".json"))
+		updateBody, err := os.ReadFile(filepath.Join("testdata", "updates", file+".json"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		upd = json.RawMessage(b)
 
 		files := make(map[string]string, len(ar.Files))
 		for _, f := range ar.Files {
 			files[f.Name] = string(f.Data)
 		}
 
-		tm := testMux(t, nil)
-		bot := testBot(t, tm, files)
+		tm := testMux(t)
+		b := testBot(t, tm, files)
 
 		mux := http.NewServeMux()
-		mux.HandleFunc("/telegram", bot.HandleTelegramWebhook)
+		mux.HandleFunc("/telegram", b.HandleTelegramWebhook)
 
 		_, err = request.Make[request.IgnoreResponse](t.Context(), request.Params{
 			Method: http.MethodPost,
 			URL:    "/telegram",
-			Body:   upd,
+			Body:   json.RawMessage(updateBody),
 			Headers: map[string]string{
 				"X-Telegram-Bot-Api-Secret-Token": "test",
 			},
@@ -98,7 +94,7 @@ def on_load():
     if files.read("asset") != "current":
         fail("wrong asset")
 `
-	b := testBot(t, testMux(t, nil), map[string]string{
+	b := testBot(t, testMux(t), map[string]string{
 		"bot.star": script,
 		"asset":    "current",
 	})
@@ -119,7 +115,7 @@ func testBot(t *testing.T, m *mux, files map[string]string) *bot.Bot {
 		BotID:       987654321,
 		BotUsername: "testbot",
 		HTTPClient:  testutil.MockHTTPClient(m.mux),
-		KVCache:     kvcache.Module(cache.NewMem(t.Context(), 1*time.Minute)),
+		KVCache:     kvcache.Module(cache.NewMem(t.Context(), time.Minute)),
 		Logger:      slog.New(slog.NewTextHandler(t.Output(), nil)),
 	})
 	if err := b.Load(t.Context(), files); err != nil {
@@ -139,53 +135,26 @@ type call struct {
 	Args   map[string]any `json:"args"`
 }
 
-const postTelegram = "POST api.telegram.org/{token}/{method}"
-
-func testMux(t *testing.T, overrides map[string]http.HandlerFunc) *mux {
+func testMux(t *testing.T) *mux {
+	t.Helper()
 	m := &mux{
 		mux: http.NewServeMux(),
 	}
-	m.mux.HandleFunc(postTelegram, orHandler(overrides[postTelegram], func(w http.ResponseWriter, r *http.Request) {
+	m.mux.HandleFunc("POST api.telegram.org/{token}/{method}", func(w http.ResponseWriter, r *http.Request) {
 		testutil.AssertEqual(t, tgToken, strings.TrimPrefix(r.PathValue("token"), "bot"))
+		b, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
 		m.mu.Lock()
-		defer m.mu.Unlock()
-		b := read(t, r.Body)
 		m.telegramCalls = append(m.telegramCalls, call{
 			Method: r.PathValue("method"),
 			Args:   testutil.UnmarshalJSON[map[string]any](t, b),
 		})
-		jsonOK(w)
-	}))
-	for pat, h := range overrides {
-		if pat == postTelegram {
-			continue
-		}
-		m.mux.HandleFunc(pat, h)
-	}
+		m.mu.Unlock()
+		web.RespondJSON(w, struct {
+			Status string `json:"status"`
+		}{Status: "success"})
+	})
 	return m
-}
-
-func orHandler(hh ...http.HandlerFunc) http.HandlerFunc {
-	for _, h := range hh {
-		if h != nil {
-			return h
-		}
-	}
-	return nil
-}
-
-func read(t *testing.T, r io.Reader) []byte {
-	b, err := io.ReadAll(r)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b
-}
-
-func jsonOK(w http.ResponseWriter) {
-	var res struct {
-		Status string `json:"status"`
-	}
-	res.Status = "success"
-	web.RespondJSON(w, res)
 }

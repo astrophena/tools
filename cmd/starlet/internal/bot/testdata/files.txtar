@@ -2,6 +2,10 @@ update: start
 -- bot.star --
 def handle(update):
     # Should succeed.
-    json = files.read("update.json")
+    content = files.read("update.json")
+    if content == "":
+        fail("update.json should not be empty")
     # Should return an error.
-    nonexistent = files.read("nonexistent.md")
+    files.read("nonexistent.md")
+-- update.json --
+{"ok": true}

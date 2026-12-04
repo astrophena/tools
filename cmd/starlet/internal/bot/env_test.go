@@ -7,30 +7,26 @@ package bot_test
 import (
 	"os"
 	"testing"
+
+	"go.astrophena.name/base/testutil"
+	"go.astrophena.name/tools/cmd/starlet/internal/bot"
 )
 
 func TestEnvironmentDocumentation(t *testing.T) {
+	t.Parallel()
 	const docFile = "doc.md"
 
-	b := testBot(t, testMux(t, nil), map[string]string{
-		"bot.star": ``, // a dummy bot.star is needed for Load
-	})
-	got := b.Documentation()
-
+	got := bot.New(bot.Opts{}).Documentation()
 	if *update {
 		if err := os.WriteFile(docFile, []byte(got), 0o644); err != nil {
 			t.Fatalf("failed to update file: %v", err)
 		}
-		t.Logf("updated file: %s", docFile)
+		return
 	}
 
 	want, err := os.ReadFile(docFile)
 	if err != nil {
 		t.Fatalf("failed to read file: %v", err)
 	}
-
-	if string(want) != got {
-		t.Errorf("Documentation() output does not match file.\nGot:\n%s\n\nWant:\n%s", got, string(want))
-		t.Logf("To update the file, run: go test -v ./... -update.")
-	}
+	testutil.AssertEqual(t, got, string(want))
 }

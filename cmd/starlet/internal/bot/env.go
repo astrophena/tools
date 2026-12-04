@@ -32,9 +32,9 @@ type member struct {
 	Members environment
 }
 
-func (d environment) stringDict() starlark.StringDict {
-	dict := make(starlark.StringDict, len(d))
-	for _, m := range d {
+func (e environment) stringDict() starlark.StringDict {
+	dict := make(starlark.StringDict, len(e))
+	for _, m := range e {
 		val := m.Value
 		if len(m.Members) > 0 {
 			val = &starlarkstruct.Module{
@@ -47,16 +47,16 @@ func (d environment) stringDict() starlark.StringDict {
 	return dict
 }
 
-func (d environment) markdown() string {
+func (e environment) markdown() string {
 	var b strings.Builder
 	b.WriteString("# Starlark Environment\n\n")
 	b.WriteString("These built-in functions and modules are available in the Starlark environment.\n\n")
-	d.render(&b, 2, "")
+	e.render(&b, 2, "")
 	return strings.TrimSpace(b.String()) + "\n"
 }
 
-func (d environment) render(b *strings.Builder, level int, prefix string) {
-	for _, m := range d {
+func (e environment) render(b *strings.Builder, level int, prefix string) {
+	for _, m := range e {
 		b.WriteString(strings.Repeat("#", level))
 		b.WriteString(" `")
 		b.WriteString(prefix)
@@ -82,7 +82,7 @@ func (b *Bot) environment(files map[string]string, llmModule *starlarkstruct.Mod
 	return environment{
 		{
 			Name: "config",
-			Doc:  "A module containing configuration information about the bot.",
+			Doc:  "Bot configuration.",
 			Members: environment{
 				{
 					Name:  "bot_id",
@@ -108,7 +108,7 @@ func (b *Bot) environment(files map[string]string, llmModule *starlarkstruct.Mod
 		},
 		{
 			Name: "debug",
-			Doc:  "A module containing debugging utilities.",
+			Doc:  "Debugging helpers.",
 			Members: environment{
 				{
 					Name:  "stack",
@@ -124,13 +124,13 @@ func (b *Bot) environment(files map[string]string, llmModule *starlarkstruct.Mod
 		},
 		{
 			Name:  "fail",
-			Doc:   "Terminates execution with a specified error message.",
+			Doc:   "Stops execution with err.",
 			Args:  []string{"err: str"},
 			Value: starlark.NewBuiltin("fail", starlarkFail),
 		},
 		{
 			Name: "files",
-			Doc:  "A module for accessing files provided to the bot.",
+			Doc:  "Reads files provided to the bot.",
 			Members: environment{
 				{
 					Name:  "read",
@@ -152,7 +152,7 @@ func (b *Bot) environment(files map[string]string, llmModule *starlarkstruct.Mod
 		},
 		{
 			Name: "markdown",
-			Doc:  "A module for Markdown conversion.",
+			Doc:  "Markdown conversion.",
 			Members: environment{
 				{
 					Name:  "convert",
@@ -165,13 +165,13 @@ func (b *Bot) environment(files map[string]string, llmModule *starlarkstruct.Mod
 		{
 			Name:  "module",
 			Args:  []string{"name: str", "**members"},
-			Doc:   "Instantiates a module struct with the name from the specified keyword arguments.",
+			Doc:   "Creates a module with the given name and keyword members.",
 			Value: starlark.NewBuiltin("module", starlarkstruct.MakeModule),
 		},
 		{
 			Name:  "struct",
 			Args:  []string{"**fields"},
-			Doc:   "Instantiates an immutable struct from the specified keyword arguments.",
+			Doc:   "Creates an immutable struct from the given keyword fields.",
 			Value: starlark.NewBuiltin("struct", starlarkstruct.Make),
 		},
 		{
@@ -181,20 +181,20 @@ func (b *Bot) environment(files map[string]string, llmModule *starlarkstruct.Mod
 		},
 		{
 			Name:  "time",
-			Doc:   "A module for time-related functions. See https://pkg.go.dev/go.starlark.net/lib/time#Module.",
+			Doc:   "Time functions. See https://pkg.go.dev/go.starlark.net/lib/time#Module.",
 			Value: starlarktime.Module,
 		},
 	}
 }
 
-func starlarkDebugStack(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+func starlarkDebugStack(thread *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	if len(args) > 0 || len(kwargs) > 0 {
 		return nil, errors.New("unexpected arguments")
 	}
 	return starlark.String(thread.CallStack().String()), nil
 }
 
-func starlarkDebugGoStack(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+func starlarkDebugGoStack(_ *starlark.Thread, _ *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	if len(args) > 0 || len(kwargs) > 0 {
 		return nil, errors.New("unexpected arguments")
 	}

@@ -4,7 +4,7 @@ These built-in functions and modules are available in the Starlark environment.
 
 ## `config`
 
-A module containing configuration information about the bot.
+Bot configuration.
 
 ### `config.bot_id`
 
@@ -24,7 +24,7 @@ The version of the bot.
 
 ## `debug`
 
-A module containing debugging utilities.
+Debugging helpers.
 
 ### `debug.stack()`
 
@@ -36,11 +36,11 @@ Returns a string describing the Go call stack.
 
 ## `fail(err: str)`
 
-Terminates execution with a specified error message.
+Stops execution with err.
 
 ## `files`
 
-A module for accessing files provided to the bot.
+Reads files provided to the bot.
 
 ### `files.read(name: str)`
 
@@ -77,7 +77,7 @@ integers, finite floats, lists, tuples, structs, or dictionaries with string key
 
 ## `markdown`
 
-A module for Markdown conversion.
+Markdown conversion.
 
 ### `markdown.convert(s: str)`
 
@@ -85,11 +85,11 @@ Converts a Markdown string to a Telegram message struct.
 
 ## `module(name: str, **members)`
 
-Instantiates a module struct with the name from the specified keyword arguments.
+Creates a module with the given name and keyword members.
 
 ## `struct(**fields)`
 
-Instantiates an immutable struct from the specified keyword arguments.
+Creates an immutable struct from the given keyword fields.
 
 ## `telegram`
 
@@ -108,4 +108,4 @@ response = telegram.call(
 
 ## `time`
 
-A module for time-related functions. See https://pkg.go.dev/go.starlark.net/lib/time#Module.
+Time functions. See https://pkg.go.dev/go.starlark.net/lib/time#Module.

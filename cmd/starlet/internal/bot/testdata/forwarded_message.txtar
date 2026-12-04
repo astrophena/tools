@@ -1,6 +1,0 @@
-update: forwarded
--- bot.star --
-load("@starlet//tg.star", "tg")
-
-def handle(update):
-    tg.send_message(config.owner_id, "Hello, world!")
