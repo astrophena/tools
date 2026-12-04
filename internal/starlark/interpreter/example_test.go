@@ -22,7 +22,7 @@ func ExampleInterpreter() {
 			interpreter.MainPkg: interpreter.MemoryLoader(files),
 		},
 		Logger: func(_ string, _ int, message string) {
-			fmt.Printf("%s\n", message)
+			fmt.Println(message)
 		},
 	}
 	if err := intr.Init(context.Background()); err != nil {

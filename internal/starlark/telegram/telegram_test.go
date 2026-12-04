@@ -6,7 +6,6 @@ package telegram
 
 import (
 	"bytes"
-	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -18,6 +17,20 @@ import (
 )
 
 func TestTelegramModule(t *testing.T) {
+	t.Parallel()
+
+	const sendMessageScript = `
+response = telegram.call(
+    method="sendMessage",
+    args={
+        "chat_id": 123456789,
+        "text": "Hello, world!"
+    }
+)
+
+print(response)
+`
+
 	cases := map[string]struct {
 		script         string
 		mockStatusCode int
@@ -26,33 +39,13 @@ func TestTelegramModule(t *testing.T) {
 		wantOutput     string
 	}{
 		"success": {
-			script: `
-response = telegram.call(
-    method="sendMessage",
-    args={
-        "chat_id": 123456789,
-        "text": "Hello, world!"
-    }
-)
-
-print(response)
-`,
+			script:         sendMessageScript,
 			mockStatusCode: http.StatusOK,
 			mockResponse:   `{"ok":true,"response":{"message_id":123}}`,
 			wantOutput:     `{"ok": True, "response": {"message_id": 123}}`,
 		},
 		"error": {
-			script: `
-response = telegram.call(
-    method="sendMessage",
-    args={
-        "chat_id": 123456789,
-        "text": "Hello, world!"
-    }
-)
-
-print(response)
-`,
+			script:         sendMessageScript,
 			mockStatusCode: http.StatusBadRequest,
 			mockResponse:   `{"ok": false, "error_code": 400, "description": "Bad Request: chat not found"}`,
 			wantErr:        "telegram.call: failed to make request",
@@ -69,12 +62,12 @@ response = telegram.call(
 
 print(response)
 `,
-			wantErr: `telegram.call: unexpected positional arguments`,
+			wantErr: "telegram.call: unexpected positional arguments",
 		},
 		"invalid_json": {
 			script: `
 response = telegram.call(
-	method="sendMessage", 
+	method="sendMessage",
 	args={"chat_id": 123456789, "text": lambda x: x}
 )
 
@@ -96,18 +89,17 @@ print(response)
 			}))
 
 			var buf bytes.Buffer
-
 			intr := &interpreter.Interpreter{
 				Predeclared: starlark.StringDict{
 					"telegram": Module("123:456", httpc),
 				},
 				Packages: map[string]interpreter.Loader{
 					interpreter.MainPkg: interpreter.MemoryLoader(map[string]string{
-						"test.star": string(tc.script),
+						"test.star": tc.script,
 					}),
 				},
 				Logger: func(file string, line int, message string) {
-					fmt.Fprint(&buf, message)
+					buf.WriteString(message)
 				},
 			}
 			if err := intr.Init(t.Context()); err != nil {
@@ -115,20 +107,17 @@ print(response)
 			}
 
 			_, err := intr.ExecModule(t.Context(), interpreter.MainPkg, "test.star")
-
 			if tc.wantErr != "" {
-				if err == nil {
-					t.Errorf("expected error, but got nil")
-				} else if !strings.Contains(err.Error(), tc.wantErr) {
-					t.Errorf("unexpected error: got %q, want to contain %q", err, tc.wantErr)
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("error = %v, want to contain %q", err, tc.wantErr)
 				}
-			} else {
-				if err != nil {
-					t.Errorf("failed to execute script: %v", err)
-				}
-				if tc.wantOutput != "" && buf.String() != tc.wantOutput {
-					t.Errorf("unexpected output: got %q, want %q", buf.String(), tc.wantOutput)
-				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("failed to execute script: %v", err)
+			}
+			if tc.wantOutput != "" {
+				testutil.AssertEqual(t, buf.String(), tc.wantOutput)
 			}
 		})
 	}

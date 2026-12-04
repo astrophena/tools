@@ -33,11 +33,14 @@ func TestLoaders(t *testing.T) {
 	if err := os.WriteFile(file, []byte("value = 1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	readErr := errors.New("read failed")
+
 	cases := map[string]struct {
-		loader  Loader
-		path    string
-		want    string
-		wantErr error
+		loader      Loader
+		path        string
+		want        string
+		wantErr     error
+		wantErrText string
 	}{
 		"filesystem": {
 			loader: FileSystemLoader(dir),
@@ -50,15 +53,18 @@ func TestLoaders(t *testing.T) {
 			wantErr: ErrNoModule,
 		},
 		"filesystem_outside": {
-			loader:  FileSystemLoader(dir),
-			path:    "../module.star",
-			wantErr: errors.New("outside the package root"),
+			loader:      FileSystemLoader(dir),
+			path:        "../module.star",
+			wantErrText: "outside the package root",
+		},
+		"filesystem_parent": {
+			loader:      FileSystemLoader(dir),
+			path:        "..",
+			wantErrText: "outside the package root",
 		},
 		"fs": {
 			loader: FSLoader(fstest.MapFS{
-				"module.star": {
-					Data: []byte("value = 2\n"),
-				},
+				"module.star": {Data: []byte("value = 2\n")},
 			}),
 			path: "module.star",
 			want: "value = 2\n",
@@ -67,6 +73,11 @@ func TestLoaders(t *testing.T) {
 			loader:  FSLoader(fstest.MapFS{}),
 			path:    "missing.star",
 			wantErr: ErrNoModule,
+		},
+		"fs_error": {
+			loader:  FSLoader(errorFS{err: readErr}),
+			path:    "module.star",
+			wantErr: readErr,
 		},
 		"memory": {
 			loader: MemoryLoader(map[string]string{"module.star": "value = 3\n"}),
@@ -83,8 +94,14 @@ func TestLoaders(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			dict, got, err := tc.loader(tc.path)
 			if tc.wantErr != nil {
-				if !errors.Is(err, tc.wantErr) && (err == nil || err.Error() != tc.wantErr.Error()) {
+				if !errors.Is(err, tc.wantErr) {
 					t.Fatalf("loader error = %v, want %v", err, tc.wantErr)
+				}
+				return
+			}
+			if tc.wantErrText != "" {
+				if err == nil || err.Error() != tc.wantErrText {
+					t.Fatalf("loader error = %v, want %q", err, tc.wantErrText)
 				}
 				return
 			}
@@ -98,17 +115,6 @@ func TestLoaders(t *testing.T) {
 				t.Fatalf("loader source = %q, want %q", got, tc.want)
 			}
 		})
-	}
-}
-
-func TestFSLoaderPropagatesErrors(t *testing.T) {
-	t.Parallel()
-	want := errors.New("read failed")
-	loader := FSLoader(errorFS{
-		err: want,
-	})
-	if _, _, err := loader("module.star"); !errors.Is(err, want) {
-		t.Fatalf("FSLoader error = %v, want %v", err, want)
 	}
 }
 

@@ -49,9 +49,9 @@ func FileSystemLoader(root string) Loader {
 		abs := filepath.Join(root, filepath.FromSlash(path))
 		rel, err := filepath.Rel(root, abs)
 		if err != nil {
-			return nil, "", fmt.Errorf("failed to calculate relative path: %v", err)
+			return nil, "", fmt.Errorf("failed to calculate relative path: %w", err)
 		}
-		if strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return nil, "", errors.New("outside the package root")
 		}
 		body, err := os.ReadFile(abs)

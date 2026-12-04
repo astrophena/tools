@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 
 	"go.astrophena.name/tools/internal/cache"
 
@@ -157,7 +158,7 @@ func fromJSONValue(v any) (starlark.Value, error) {
 	case bool:
 		return starlark.Bool(v), nil
 	case float64:
-		if float64(int64(v)) == v {
+		if v >= math.MinInt64 && v < -float64(math.MinInt64) && v == math.Trunc(v) {
 			return starlark.MakeInt64(int64(v)), nil
 		}
 		return starlark.Float(v), nil
@@ -221,9 +222,7 @@ func fromJSONObject(obj map[string]any) (starlark.Value, error) {
 			if err != nil {
 				return nil, err
 			}
-			if err := dict.SetKey(starlark.String(key), value); err != nil {
-				return nil, err
-			}
+			_ = dict.SetKey(starlark.String(key), value)
 		}
 		return dict, nil
 	}

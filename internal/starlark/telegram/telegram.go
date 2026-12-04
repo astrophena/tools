@@ -27,9 +27,11 @@ const (
 // Module returns the telegram Starlark module.
 func Module(token string, client *http.Client) *starlarkstruct.Module {
 	m := &module{
-		httpc:    client,
-		token:    token,
-		scrubber: strings.NewReplacer(token, "[EXPUNGED]"),
+		httpc: client,
+		token: token,
+	}
+	if token != "" {
+		m.scrubber = strings.NewReplacer(token, "[EXPUNGED]")
 	}
 	return &starlarkstruct.Module{
 		Name: "telegram",
@@ -48,7 +50,7 @@ type module struct {
 
 func (m *module) call(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	if len(args) > 0 {
-		return starlark.None, fmt.Errorf("%s: unexpected positional arguments", b.Name())
+		return nil, fmt.Errorf("%s: unexpected positional arguments", b.Name())
 	}
 	var (
 		method string
@@ -60,14 +62,14 @@ func (m *module) call(thread *starlark.Thread, b *starlark.Builtin, args starlar
 
 	encoded, err := starlark.Call(thread, starlarkjson.Module.Members["encode"], starlark.Tuple{params}, nil)
 	if err != nil {
-		return nil, fmt.Errorf("%s: failed to encode received args to JSON: %v", b.Name(), err)
+		return nil, fmt.Errorf("%s: failed to encode received args to JSON: %w", b.Name(), err)
 	}
 	body := json.RawMessage(encoded.(starlark.String))
 
 	resp, err := request.Make[json.RawMessage](interpreter.Context(thread),
 		m.requestParams(http.MethodPost, botURL+m.token+"/"+method, body))
 	if err != nil {
-		return nil, fmt.Errorf("%s: failed to make request: %s", b.Name(), err)
+		return nil, fmt.Errorf("%s: failed to make request: %w", b.Name(), err)
 	}
 
 	return starlark.Call(thread, starlarkjson.Module.Members["decode"], starlark.Tuple{starlark.String(resp)}, nil)
@@ -89,13 +91,13 @@ func (m *module) getFile(thread *starlark.Thread, b *starlark.Builtin, args star
 	fi, err := request.Make[fileInfo](ctx, m.requestParams(http.MethodPost,
 		botURL+m.token+"/getFile", map[string]string{"file_id": fileID}))
 	if err != nil {
-		return nil, fmt.Errorf("%s: failed to call getFile on file %q: %v", b.Name(), fileID, err)
+		return nil, fmt.Errorf("%s: failed to call getFile on file %q: %w", b.Name(), fileID, err)
 	}
 
 	buf, err := request.Make[request.Bytes](ctx, m.requestParams(http.MethodGet,
 		fileURL+m.token+"/"+fi.Result.FilePath, nil))
 	if err != nil {
-		return nil, fmt.Errorf("%s: failed to download file %q: %v", b.Name(), fileID, err)
+		return nil, fmt.Errorf("%s: failed to download file %q: %w", b.Name(), fileID, err)
 	}
 
 	return starlark.Bytes(buf), nil

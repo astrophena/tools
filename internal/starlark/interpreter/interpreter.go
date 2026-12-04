@@ -196,7 +196,7 @@ func (intr *Interpreter) Init(ctx context.Context) error {
 	intr.globals["exec"] = starlark.NewBuiltin("exec", intr.exec)
 
 	top, err := intr.LoadModule(ctx, StdlibPkg, "builtins.star")
-	if err != nil && err != ErrNoModule && err != ErrNoPackage {
+	if err != nil && !errors.Is(err, ErrNoModule) && !errors.Is(err, ErrNoPackage) {
 		return err
 	}
 	for k, v := range top {
@@ -290,10 +290,10 @@ func (intr *Interpreter) LoadSource(th *starlark.Thread, ref string) (string, er
 		err = errors.New("it is a native Go module")
 	}
 	if err != nil {
-		if err == ErrNoModule {
+		if errors.Is(err, ErrNoModule) {
 			err = errors.New("no such file")
 		}
-		return "", fmt.Errorf("cannot load %s: %s", target, err)
+		return "", fmt.Errorf("cannot load %s: %w", target, err)
 	}
 	return src, nil
 }
@@ -330,12 +330,12 @@ func (intr *Interpreter) exec(th *starlark.Thread, b *starlark.Builtin, args sta
 		return nil, err
 	}
 	dict, err := intr.execModule(Context(th), key)
-	if evalErr, ok := err.(*starlark.EvalError); ok {
+	if evalErr, ok := errors.AsType[*starlark.EvalError](err); ok {
 		// Include the inner backtrace in the error for the outer exec call.
 		return nil, fmt.Errorf("exec %s failed: %s", ref, evalErr.Backtrace())
 	}
 	if err != nil {
-		return nil, fmt.Errorf("cannot exec %s: %s", ref, err)
+		return nil, fmt.Errorf("cannot exec %s: %w", ref, err)
 	}
 
 	return starlarkstruct.FromStringDict(starlark.String("execed"), dict), nil
@@ -369,7 +369,7 @@ func (intr *Interpreter) runModule(ctx context.Context, key ModuleKey, kind thre
 		}
 		dict, err := intr.loadModule(ctx, key)
 		// Preserve the inner backtrace, as in exec.
-		if evalErr, ok := err.(*starlark.EvalError); ok {
+		if evalErr, ok := errors.AsType[*starlark.EvalError](err); ok {
 			err = errors.New(evalErr.Backtrace())
 		}
 		return dict, err

@@ -19,36 +19,6 @@ import (
 	"go.starlark.net/starlarkstruct"
 )
 
-func TestContentPartType(t *testing.T) {
-	cases := map[string]struct {
-		role string
-		want string
-	}{
-		"assistant": {
-			role: "assistant",
-			want: "output_text",
-		},
-		"legacy_model": {
-			role: "model",
-			want: "output_text",
-		},
-		"user": {
-			role: "user",
-			want: "input_text",
-		},
-		"system": {
-			role: "system",
-			want: "input_text",
-		},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			testutil.AssertEqual(t, contentPartType(tc.role), tc.want)
-		})
-	}
-}
-
 func TestGenerateAndUsage(t *testing.T) {
 	var gotParams llmapi.ResponseParams
 	httpc := testutil.MockHTTPClient(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -77,6 +47,7 @@ func TestGenerateAndUsage(t *testing.T) {
 	contents := starlark.NewList([]starlark.Value{
 		starlark.Tuple{starlark.String("user"), starlark.String("hello")},
 		starlark.Tuple{starlark.String("assistant"), starlark.String("earlier")},
+		starlark.Tuple{starlark.String("model"), starlark.String("legacy")},
 	})
 
 	value, err := starlark.Call(thread, module.Members["generate"], starlark.Tuple{
@@ -93,12 +64,13 @@ func TestGenerateAndUsage(t *testing.T) {
 	testutil.AssertEqual(t, value, starlark.String("generated text"))
 	testutil.AssertEqual(t, gotParams.Model, "test-model")
 	testutil.AssertEqual(t, gotParams.Instructions, "be concise")
-	if len(gotParams.Input) != 3 {
-		t.Fatalf("input messages = %d, want 3", len(gotParams.Input))
+	if len(gotParams.Input) != 4 {
+		t.Fatalf("input messages = %d, want 4", len(gotParams.Input))
 	}
 	testutil.AssertEqual(t, gotParams.Input[0].Content[0].Type, "input_text")
 	testutil.AssertEqual(t, gotParams.Input[1].Content[0].Type, "output_text")
-	if got := gotParams.Input[2].Content[0].ImageURL; !strings.HasPrefix(got, "data:image/png;base64,") {
+	testutil.AssertEqual(t, gotParams.Input[2].Content[0].Type, "output_text")
+	if got := gotParams.Input[3].Content[0].ImageURL; !strings.HasPrefix(got, "data:image/png;base64,") {
 		t.Fatalf("image URL = %q, want PNG data URL", got)
 	}
 
@@ -150,9 +122,9 @@ func TestGenerateRejectsInvalidContents(t *testing.T) {
 		},
 	}
 
+	module := Module(client, "")
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			module := Module(client, "")
 			contents := starlark.NewList([]starlark.Value{tc.item})
 			_, err := starlark.Call(new(interpreter.Interpreter).Thread(t.Context()), module.Members["generate"], starlark.Tuple{
 				starlark.String("test-model"),

@@ -80,22 +80,18 @@ func structToDict(rv reflect.Value) (starlark.Value, error) {
 			continue
 		}
 
-		fieldName, ok := field.Tag.Lookup("starlark")
-		if !ok {
-			if name, ok := field.Tag.Lookup("json"); ok {
-				fieldName = strings.TrimSuffix(name, ",omitempty")
-			} else {
-				fieldName = field.Name
-			}
+		fieldName := field.Name
+		if name, ok := field.Tag.Lookup("starlark"); ok {
+			fieldName = name
+		} else if name, ok := field.Tag.Lookup("json"); ok {
+			fieldName = strings.TrimSuffix(name, ",omitempty")
 		}
 
 		value, err := To(rv.Field(i).Interface())
 		if err != nil {
 			return nil, fmt.Errorf("convert field %q: %w", fieldName, err)
 		}
-		if err := dict.SetKey(starlark.String(fieldName), value); err != nil {
-			return nil, fmt.Errorf("set field %q: %w", fieldName, err)
-		}
+		_ = dict.SetKey(starlark.String(fieldName), value)
 	}
 
 	return dict, nil

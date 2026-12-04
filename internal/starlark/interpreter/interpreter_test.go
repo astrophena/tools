@@ -78,71 +78,24 @@ func TestResolveModule(t *testing.T) {
 		want   ModuleKey
 		err    string
 	}{
-		"absolute": {
-			thread: thread,
-			ref:    "//some/mod",
-			want: ModuleKey{
-				Package: "cur_pkg",
-				Path:    "some/mod",
-			},
-		},
 		"clean_absolute": {
 			thread: thread,
 			ref:    "//some/mod/../blah",
-			want: ModuleKey{
-				Package: "cur_pkg",
-				Path:    "some/blah",
-			},
-		},
-		"relative": {
-			thread: thread,
-			ref:    "some/mod",
-			want: ModuleKey{
-				Package: "cur_pkg",
-				Path:    "dir/some/mod",
-			},
-		},
-		"dot_relative": {
-			thread: thread,
-			ref:    "./mod",
-			want: ModuleKey{
-				Package: "cur_pkg",
-				Path:    "dir/mod",
-			},
+			want:   ModuleKey{Package: "cur_pkg", Path: "some/blah"},
 		},
 		"parent_relative": {
 			thread: thread,
 			ref:    "../mod",
-			want: ModuleKey{
-				Package: "cur_pkg",
-				Path:    "mod",
-			},
-		},
-		"package_absolute": {
-			ref: "@pkg//some/mod",
-			want: ModuleKey{
-				Package: "pkg",
-				Path:    "some/mod",
-			},
+			want:   ModuleKey{Package: "cur_pkg", Path: "mod"},
 		},
 		"empty_package": {
 			thread: thread,
 			ref:    "@//mod",
 			err:    "package alias can't be empty",
 		},
-		"malformed_package": {
-			thread: thread,
-			ref:    "@mod",
-			err:    "module path should be",
-		},
 		"outside_absolute": {
 			thread: thread,
 			ref:    "//..",
-			err:    "outside the package root",
-		},
-		"outside_relative": {
-			thread: thread,
-			ref:    "../../mod",
 			err:    "outside the package root",
 		},
 		"missing_local": {

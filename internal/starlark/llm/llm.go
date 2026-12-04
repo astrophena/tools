@@ -17,31 +17,31 @@ import (
 	"go.starlark.net/starlarkstruct"
 )
 
-// Module returns the llm Starlark module. Usage tracking is disabled if
-// usagePath is empty or the usage file cannot be opened.
+// Module returns the llm Starlark module.
+// Usage tracking is disabled if usagePath is empty or the usage file cannot be opened.
 func Module(client *llm.Client, usagePath string) *starlarkstruct.Module {
-	usage, _ := newUsageStore(usagePath)
+	store, _ := newUsageStore(usagePath)
 	m := &module{
 		client: client,
-		usage:  usage,
+		store:  store,
 	}
 	return &starlarkstruct.Module{
 		Name: "llm",
 		Members: starlark.StringDict{
 			"generate": starlark.NewBuiltin("llm.generate", m.generate),
-			"usage":    starlark.NewBuiltin("llm.usage", m.getUsage),
+			"usage":    starlark.NewBuiltin("llm.usage", m.usage),
 		},
 	}
 }
 
 type module struct {
 	client *llm.Client
-	usage  *usageStore
+	store  *usageStore
 }
 
 func (m *module) generate(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	if m.client == nil {
-		return starlark.None, fmt.Errorf("%s: LLM API is not available", b.Name())
+		return nil, fmt.Errorf("%s: LLM API is not available", b.Name())
 	}
 
 	var (
@@ -109,11 +109,11 @@ func (m *module) generate(thread *starlark.Thread, b *starlark.Builtin, args sta
 		Instructions: instructions,
 	})
 	if err != nil {
-		return starlark.None, fmt.Errorf("%s: failed to generate text: %w", b.Name(), err)
+		return nil, fmt.Errorf("%s: failed to generate text: %w", b.Name(), err)
 	}
-	if m.usage != nil {
-		if err := m.usage.add(usageKey, time.Now(), resp.Usage.InputTokens, resp.Usage.OutputTokens); err != nil {
-			return starlark.None, fmt.Errorf("%s: failed to persist usage: %w", b.Name(), err)
+	if m.store != nil {
+		if err := m.store.add(usageKey, time.Now(), resp.Usage.InputTokens, resp.Usage.OutputTokens); err != nil {
+			return nil, fmt.Errorf("%s: failed to persist usage: %w", b.Name(), err)
 		}
 	}
 
@@ -129,7 +129,7 @@ func contentPartType(role string) string {
 	}
 }
 
-func (m *module) getUsage(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+func (m *module) usage(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	var (
 		key  string
 		date string
@@ -137,10 +137,10 @@ func (m *module) getUsage(_ *starlark.Thread, b *starlark.Builtin, args starlark
 	if err := starlark.UnpackArgs(b.Name(), args, kwargs, "key", &key, "date?", &date); err != nil {
 		return nil, err
 	}
-	if m.usage == nil {
+	if m.store == nil {
 		return starlarkstruct.FromStringDict(starlark.String("usage"), starlark.StringDict{}), nil
 	}
-	u := m.usage.get(key, date)
+	u := m.store.get(key, date)
 	return starlarkstruct.FromStringDict(starlark.String("usage"), starlark.StringDict{
 		"input_tokens":  starlark.MakeInt64(u.InputTokens),
 		"output_tokens": starlark.MakeInt64(u.OutputTokens),
