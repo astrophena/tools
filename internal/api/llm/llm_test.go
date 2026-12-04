@@ -12,7 +12,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"regexp"
 	"strings"
 	"testing"
 
@@ -24,8 +23,8 @@ import (
 //
 //	$  LLM_API_URL=... LLM_API_KEY=... LLM_MODEL=... go test -run TestCreateResponse -httprecord testdata/create_response.httprr
 //
-// For OpenAI, LLM_API_URL is usually https://api.openai.com/v1. For providers
-// such as OpenRouter, use that provider's OpenAI Responses-compatible base URL.
+// For OpenAI, LLM_API_URL is usually https://api.openai.com/v1.
+// For providers such as OpenRouter, use that provider's OpenAI Responses-compatible base URL.
 // LLM_MODEL defaults to gpt-4.1-mini.
 //
 // (notice an extra space before command to prevent recording it in shell
@@ -77,7 +76,15 @@ func TestCreateResponse(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		data = responseUserRe.ReplaceAll(data, []byte(`"user":"example"`))
+		var payload map[string]any
+		if err := json.Unmarshal(data, &payload); err == nil {
+			if _, ok := payload["user"]; ok {
+				payload["user"] = "example"
+				if scrubbed, err := json.Marshal(payload); err == nil {
+					data = scrubbed
+				}
+			}
+		}
 		resp.Body = io.NopCloser(bytes.NewReader(data))
 		resp.ContentLength = int64(len(data))
 
@@ -136,8 +143,6 @@ func TestCreateResponse(t *testing.T) {
 		t.Fatal("response output token usage is empty")
 	}
 }
-
-var responseUserRe = regexp.MustCompile(`"user":"[^"]*"`)
 
 func TestResponseOutputText(t *testing.T) {
 	cases := map[string]struct {

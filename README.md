@@ -20,7 +20,7 @@ $ git clone https://github.com/astrophena/tools
 $ cd tools
 ```
 
-To run the tests, run:
+Run the tests with:
 
 ```sh
 $ go test ./...

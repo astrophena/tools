@@ -36,14 +36,14 @@ func TestGet(t *testing.T) {
 
 	testutil.AssertEqual(t, len(gist.Files), 1)
 
-	testutil.AssertEqual(t, strings.HasPrefix(gist.Files["proxy.go"].Content, "// The proxy binary"), true)
+	if got := gist.Files["proxy.go"].Content; !strings.HasPrefix(got, "// The proxy binary") {
+		t.Errorf("proxy.go = %q, want prefix %q", got, "// The proxy binary")
+	}
 }
 
 // Updating this test:
 //
 //	$ GITHUB_TOKEN="$(gh auth token)" go test -httprecord testdata/update.httprr
-//
-
 func TestUpdate(t *testing.T) {
 	rec, err := rr.Open(filepath.Join("testdata", "update.httprr"), http.DefaultTransport)
 	if err != nil {
