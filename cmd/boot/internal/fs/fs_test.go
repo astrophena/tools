@@ -18,15 +18,14 @@ import (
 	"go.starlark.net/starlark"
 )
 
-func TestFSDir(t *testing.T) {
+func newTestModule(t *testing.T) (string, *testutil.TaskHarness, *module) {
+	t.Helper()
 	root := t.TempDir()
-	rt := &boot.Runtime{
-		Root: root,
-	}
-	h := testutil.NewTask(t, "test")
-	m := &module{
-		rt: rt,
-	}
+	return root, testutil.NewTask(t, "test"), &module{rt: &boot.Runtime{Root: root}}
+}
+
+func TestFSDir(t *testing.T) {
+	root, h, m := newTestModule(t)
 	dirPath := filepath.Join(root, "testdir")
 	action := h.EmitOne("fs.dir", m.dir, starlark.Tuple{starlark.String(dirPath)}, nil)
 	res, err := action.Apply(t.Context(), false)
@@ -56,14 +55,7 @@ func TestFSDir(t *testing.T) {
 }
 
 func TestFSFile(t *testing.T) {
-	root := t.TempDir()
-	rt := &boot.Runtime{
-		Root: root,
-	}
-	h := testutil.NewTask(t, "test")
-	m := &module{
-		rt: rt,
-	}
+	root, h, m := newTestModule(t)
 
 	filePath := filepath.Join(root, "testfile.txt")
 	content := "hello world"
@@ -130,14 +122,7 @@ func TestFSFile(t *testing.T) {
 }
 
 func TestFSTemplate(t *testing.T) {
-	root := t.TempDir()
-	rt := &boot.Runtime{
-		Root: root,
-	}
-	h := testutil.NewTask(t, "test")
-	m := &module{
-		rt: rt,
-	}
+	root, h, m := newTestModule(t)
 
 	values := starlark.NewDict(1)
 	if err := values.SetKey(starlark.String("name"), starlark.String("boot")); err != nil {
@@ -161,14 +146,7 @@ func TestFSTemplate(t *testing.T) {
 }
 
 func TestFSChmod(t *testing.T) {
-	root := t.TempDir()
-	rt := &boot.Runtime{
-		Root: root,
-	}
-	h := testutil.NewTask(t, "test")
-	m := &module{
-		rt: rt,
-	}
+	root, h, m := newTestModule(t)
 	filePath := filepath.Join(root, "testfile.txt")
 	if err := os.WriteFile(filePath, []byte("hello"), 0o644); err != nil {
 		t.Fatal(err)
@@ -206,14 +184,7 @@ func TestFSChmod(t *testing.T) {
 }
 
 func TestFSRemoveDanglingSymlink(t *testing.T) {
-	root := t.TempDir()
-	rt := &boot.Runtime{
-		Root: root,
-	}
-	h := testutil.NewTask(t, "test")
-	m := &module{
-		rt: rt,
-	}
+	root, h, m := newTestModule(t)
 	linkPath := filepath.Join(root, "dangling")
 	if err := os.Symlink(filepath.Join(root, "missing"), linkPath); err != nil {
 		t.Fatal(err)
@@ -233,14 +204,7 @@ func TestFSRemoveDanglingSymlink(t *testing.T) {
 }
 
 func TestFSSymlink(t *testing.T) {
-	root := t.TempDir()
-	rt := &boot.Runtime{
-		Root: root,
-	}
-	h := testutil.NewTask(t, "test")
-	m := &module{
-		rt: rt,
-	}
+	root, h, m := newTestModule(t)
 
 	sourcePath := filepath.Join(root, "source.txt")
 	targetPath := filepath.Join(root, "target.txt")
@@ -286,7 +250,7 @@ func TestFSSyncTreeChangeCheck(t *testing.T) {
 		t.Skip("rsync not found in PATH")
 	}
 
-	root := t.TempDir()
+	root, h, m := newTestModule(t)
 	source := filepath.Join(root, "source")
 	target := filepath.Join(root, "target")
 	if err := os.Mkdir(source, 0o755); err != nil {
@@ -296,13 +260,6 @@ func TestFSSyncTreeChangeCheck(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rt := &boot.Runtime{
-		Root: root,
-	}
-	h := testutil.NewTask(t, "test")
-	m := &module{
-		rt: rt,
-	}
 	action := h.EmitOne("fs.sync_tree", m.syncTree, nil, []starlark.Tuple{
 		{starlark.String("source"), starlark.String(source)},
 		{starlark.String("target"), starlark.String(target)},
@@ -345,7 +302,7 @@ func TestFSSyncTreePlanWithoutSudo(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("sudo is not needed when running as root")
 	}
-	root := t.TempDir()
+	root, h, m := newTestModule(t)
 	source := filepath.Join(root, "source")
 	if err := os.Mkdir(source, 0o755); err != nil {
 		t.Fatal(err)
@@ -354,12 +311,6 @@ func TestFSSyncTreePlanWithoutSudo(t *testing.T) {
 	testutil.Commands(t, map[string]string{
 		"sudo": "#!/bin/sh\ntouch " + marker + "\n",
 	})
-	h := testutil.NewTask(t, "test")
-	m := &module{
-		rt: &boot.Runtime{
-			Root: root,
-		},
-	}
 	action := h.EmitOne("fs.sync_tree", m.syncTree, nil, []starlark.Tuple{
 		{starlark.String("source"), starlark.String(source)},
 		{starlark.String("target"), starlark.String(filepath.Join(root, "target"))},
@@ -369,7 +320,7 @@ func TestFSSyncTreePlanWithoutSudo(t *testing.T) {
 	if err != nil || result != boot.ResultChange {
 		t.Fatalf("plan = %s, %v; want change", result, err)
 	}
-	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+	if _, err := os.Stat(marker); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("sudo was invoked: %v", err)
 	}
 }

@@ -2,7 +2,7 @@
 // Use of this source code is governed by the ISC
 // license that can be found in the LICENSE.md file.
 
-// Package ssh provides boot Starlark primitives for SSH configuration.
+// Package ssh implements the Starlark ssh module.
 package ssh
 
 import (
@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 
 	boot "go.astrophena.name/tools/cmd/boot/internal"
@@ -40,7 +39,7 @@ type module struct {
 func (m *module) key(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	var (
 		path       string
-		keyType    string = "ed25519"
+		keyType    = "ed25519"
 		comment    string
 		passphrase string
 	)
@@ -77,8 +76,7 @@ func (m *module) key(thread *starlark.Thread, b *starlark.Builtin, args starlark
 			if err := os.MkdirAll(filepath.Dir(abs), 0o700); err != nil {
 				return "", err
 			}
-			cmd := exec.CommandContext(ctx, "ssh-keygen", "-q", "-t", keyType, "-C", comment, "-N", passphrase, "-f", abs)
-			if err := boot.RunCmd(cmd); err != nil {
+			if err := boot.RunCommand(ctx, "", "ssh-keygen", "-q", "-t", keyType, "-C", comment, "-N", passphrase, "-f", abs); err != nil {
 				return "", err
 			}
 			return boot.ResultChange, nil

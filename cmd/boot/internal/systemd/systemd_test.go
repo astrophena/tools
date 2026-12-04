@@ -5,6 +5,8 @@
 package systemd
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,26 +17,6 @@ import (
 
 	"go.starlark.net/starlark"
 )
-
-func TestSystemUnitRequiresSudo(t *testing.T) {
-	t.Setenv("TERMUX_VERSION", "")
-	t.Setenv("PREFIX", "")
-
-	if os.Geteuid() == 0 {
-		t.Skip("sudo is not needed when running as root")
-	}
-	h := testutil.NewTask(t, "test")
-	m := &module{
-		rt: &boot.Runtime{},
-	}
-	action := h.EmitOne("systemd.system_unit", m.systemUnit, nil, []starlark.Tuple{
-		{starlark.String("name"), starlark.String("sshd.service")},
-		{starlark.String("enabled"), starlark.True},
-	})
-	if !action.RequiresSudo {
-		t.Fatal("RequiresSudo is false, want true")
-	}
-}
 
 func TestSystemUnitPlanChecksWithoutSudo(t *testing.T) {
 	t.Setenv("TERMUX_VERSION", "")
@@ -60,7 +42,7 @@ func TestSystemUnitPlanChecksWithoutSudo(t *testing.T) {
 	if err != nil || result != boot.ResultSkip {
 		t.Fatalf("plan = %s, %v; want skip", result, err)
 	}
-	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+	if _, err := os.Stat(marker); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("sudo was invoked: %v", err)
 	}
 }

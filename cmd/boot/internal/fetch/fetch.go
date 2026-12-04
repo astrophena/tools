@@ -2,7 +2,7 @@
 // Use of this source code is governed by the ISC
 // license that can be found in the LICENSE.md file.
 
-// Package fetch provides boot Starlark primitives for downloading files.
+// Package fetch implements the Starlark fetch module.
 package fetch
 
 import (
@@ -45,7 +45,7 @@ func (m *module) file(thread *starlark.Thread, b *starlark.Builtin, args starlar
 	var (
 		url      string
 		path     string
-		mode     int = 0o644
+		mode     = 0o644
 		checksum string
 	)
 	if err := starlark.UnpackArgs(
@@ -81,17 +81,8 @@ func (m *module) file(thread *starlark.Thread, b *starlark.Builtin, args starlar
 			if dryRun {
 				return boot.ResultChange, nil
 			}
-			if err := download(ctx, url, abs, targetMode); err != nil {
+			if err := download(ctx, url, abs, checksum, targetMode); err != nil {
 				return "", err
-			}
-			if checksum != "" {
-				ok, err := fileMatches(abs, checksum, targetMode)
-				if err != nil {
-					return "", err
-				}
-				if !ok {
-					return "", fmt.Errorf("checksum mismatch for %s", abs)
-				}
 			}
 			return boot.ResultChange, nil
 		},
@@ -105,10 +96,10 @@ func normalizeChecksum(checksum string) (string, error) {
 		return "", nil
 	}
 	if len(checksum) != sha256.Size*2 {
-		return "", fmt.Errorf("checksum must be a SHA-256 hex digest")
+		return "", errors.New("checksum must be a SHA-256 hex digest")
 	}
 	if _, err := hex.DecodeString(checksum); err != nil {
-		return "", fmt.Errorf("checksum must be a SHA-256 hex digest")
+		return "", errors.New("checksum must be a SHA-256 hex digest")
 	}
 	return strings.ToLower(checksum), nil
 }
@@ -127,7 +118,7 @@ func fileMatches(path, checksum string, mode os.FileMode) (bool, error) {
 	if checksum == "" {
 		return true, nil
 	}
-	got, err := fileSHA256(path)
+	got, err := boot.FileSHA256(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return false, nil
 	}
@@ -137,21 +128,7 @@ func fileMatches(path, checksum string, mode os.FileMode) (bool, error) {
 	return got == checksum, nil
 }
 
-func fileSHA256(path string) (string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer f.Close()
-
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(h.Sum(nil)), nil
-}
-
-func download(ctx context.Context, url, path string, mode os.FileMode) error {
+func download(ctx context.Context, url, path, checksum string, mode os.FileMode) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return err
@@ -175,7 +152,12 @@ func download(ctx context.Context, url, path string, mode os.FileMode) error {
 	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
 
-	if _, err := io.Copy(tmp, resp.Body); err != nil {
+	dst := io.Writer(tmp)
+	h := sha256.New()
+	if checksum != "" {
+		dst = io.MultiWriter(tmp, h)
+	}
+	if _, err := io.Copy(dst, resp.Body); err != nil {
 		tmp.Close()
 		return err
 	}
@@ -185,6 +167,9 @@ func download(ctx context.Context, url, path string, mode os.FileMode) error {
 	}
 	if err := tmp.Close(); err != nil {
 		return err
+	}
+	if checksum != "" && hex.EncodeToString(h.Sum(nil)) != checksum {
+		return fmt.Errorf("checksum mismatch for %s", path)
 	}
 	return os.Rename(tmpPath, path)
 }

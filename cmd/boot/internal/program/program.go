@@ -2,11 +2,12 @@
 // Use of this source code is governed by the ISC
 // license that can be found in the LICENSE.md file.
 
-// Package program implements the Starlark module for protocol-driven program updates.
+// Package program implements the Starlark program module.
 package program
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"slices"
@@ -49,7 +50,7 @@ func update(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, k
 			if err != nil {
 				return "", err
 			}
-			switch strings.TrimSpace(string(out)) {
+			switch got := strings.TrimSpace(string(out)); got {
 			case "false":
 				return boot.ResultSkip, nil
 			case "true":
@@ -61,7 +62,7 @@ func update(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, k
 				}
 				return boot.ResultChange, nil
 			default:
-				return "", fmt.Errorf("%s returned invalid update check result %q", strings.Join(checkArgv, " "), strings.TrimSpace(string(out)))
+				return "", fmt.Errorf("%s returned invalid update check result %q", strings.Join(checkArgv, " "), got)
 			}
 		},
 	})
@@ -70,7 +71,7 @@ func update(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, k
 
 func unpackArgv(list *starlark.List) ([]string, error) {
 	if list == nil || list.Len() == 0 {
-		return nil, fmt.Errorf("argv cannot be empty")
+		return nil, errors.New("argv cannot be empty")
 	}
 	argv := make([]string, 0, list.Len())
 	for i := range list.Len() {

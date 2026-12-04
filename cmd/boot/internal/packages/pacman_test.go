@@ -70,41 +70,42 @@ printf 'zlib\nknown\ngit\n'
 	}
 }
 
-func TestCheckOrphansSkipsWhenNone(t *testing.T) {
-	testutil.Commands(t, map[string]string{
-		"pacman": `#!/bin/sh
-case "$*" in
-"-Qtdq") exit 1 ;;
-*) exit 2 ;;
-esac
-`,
-	})
-
-	result, warnings := runOrphansAction(t)
-	if result != boot.ResultSkip {
-		t.Fatalf("result = %s, want %s", result, boot.ResultSkip)
+func TestCheckOrphans(t *testing.T) {
+	cases := map[string]struct {
+		script   string
+		wantWarn string
+	}{
+		"none": {
+			script: "#!/bin/sh\ntest \"$*\" = \"-Qtdq\" && exit 1 || exit 2\n",
+		},
+		"present": {
+			script:   "#!/bin/sh\ntest \"$*\" = \"-Qtdq\" || exit 2\nprintf 'oldlib\\nunused\\n'\n",
+			wantWarn: "oldlib",
+		},
 	}
-	if len(warnings) != 0 {
-		t.Fatalf("warnings = %q, want none", warnings)
-	}
-}
 
-func TestCheckOrphansWarnsWhenPresent(t *testing.T) {
-	testutil.Commands(t, map[string]string{
-		"pacman": `#!/bin/sh
-case "$*" in
-"-Qtdq") printf 'oldlib\nunused\n'; exit 0 ;;
-*) exit 2 ;;
-esac
-`,
-	})
-
-	result, warnings := runOrphansAction(t)
-	if result != boot.ResultSkip {
-		t.Fatalf("result = %s, want %s", result, boot.ResultSkip)
-	}
-	if len(warnings) != 1 || !strings.Contains(warnings[0], "orphaned packages found") || !strings.Contains(warnings[0], "oldlib") {
-		t.Fatalf("warning missing orphan details: %q", warnings)
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			testutil.Commands(t, map[string]string{"pacman": tc.script})
+			h := testutil.NewTask(t, "test")
+			action := h.EmitOne("pacman.check_orphans", checkOrphans, nil, nil)
+			result, warnings, err := testutil.RunAction(t.Context(), action, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result != boot.ResultSkip {
+				t.Fatalf("result = %s, want %s", result, boot.ResultSkip)
+			}
+			if tc.wantWarn == "" {
+				if len(warnings) != 0 {
+					t.Fatalf("warnings = %q, want none", warnings)
+				}
+				return
+			}
+			if len(warnings) != 1 || !strings.Contains(warnings[0], "orphaned packages found") || !strings.Contains(warnings[0], tc.wantWarn) {
+				t.Fatalf("warning missing orphan details: %q", warnings)
+			}
+		})
 	}
 }
 
@@ -125,15 +126,4 @@ func TestPacnewFilesSorted(t *testing.T) {
 	if len(files) != 3 || !strings.HasSuffix(files[0], "a.conf.pacnew") || !strings.HasSuffix(files[2], "z.conf.pacnew") {
 		t.Fatalf("files = %v, want sorted pacnew files", files)
 	}
-}
-
-func runOrphansAction(t *testing.T) (boot.Result, []string) {
-	t.Helper()
-	h := testutil.NewTask(t, "test")
-	action := h.EmitOne("pacman.check_orphans", checkOrphans, nil, nil)
-	result, warnings, err := testutil.RunAction(t.Context(), action, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return result, warnings
 }

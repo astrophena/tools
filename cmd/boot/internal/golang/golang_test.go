@@ -5,12 +5,14 @@
 package golang
 
 import (
+	"debug/buildinfo"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"testing"
 
@@ -93,12 +95,15 @@ func TestGoInstallLocalConditions(t *testing.T) {
 }
 
 func TestProxyUpToDateFixedVersion(t *testing.T) {
-	info := goBuildInfo{
-		Path:    "example.com/tool",
-		Module:  "example.com/tool",
-		Version: "v1.2.3",
+	t.Parallel()
+	info := &buildinfo.BuildInfo{
+		Path: "example.com/tool",
+		Main: debug.Module{
+			Path:    "example.com/tool",
+			Version: "v1.2.3",
+		},
 	}
-	upToDate, err := proxyUpToDate(t.Context(), "example.com/tool@v1.2.3", info)
+	upToDate, err := proxyUpToDate(t.Context(), defaultProxyURL, "example.com/tool@v1.2.3", info)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,11 +113,7 @@ func TestProxyUpToDateFixedVersion(t *testing.T) {
 }
 
 func TestLatestModuleUsesProxy(t *testing.T) {
-	oldProxy := goProxyURL
-	defer func() {
-		goProxyURL = oldProxy
-	}()
-
+	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/example.com/hello/@latest" {
 			t.Errorf("request path = %q, want /example.com/hello/@latest", r.URL.Path)
@@ -120,9 +121,8 @@ func TestLatestModuleUsesProxy(t *testing.T) {
 		fmt.Fprint(w, `{"Version":"v1.2.3","Time":"2026-05-30T00:00:00Z"}`)
 	}))
 	defer server.Close()
-	goProxyURL = server.URL
 
-	info, err := latestModule(t.Context(), "example.com/hello")
+	info, err := latestModule(t.Context(), server.URL, "example.com/hello")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,32 +147,20 @@ func TestLocalUpToDate(t *testing.T) {
 	testutil.RunGit(t, root, "commit", "-m", "initial")
 	head := strings.TrimSpace(testutil.RunGitOutput(t, root, "rev-parse", "HEAD"))
 
-	upToDate, err := localUpToDate(t.Context(), root, goBuildInfo{
-		Settings: map[string]string{
-			"vcs.revision": head,
-			"vcs.modified": "false",
+	info := &buildinfo.BuildInfo{
+		Settings: []debug.BuildSetting{
+			{Key: "vcs.revision", Value: head},
+			{Key: "vcs.modified", Value: "false"},
 		},
-	})
-	if err != nil {
-		t.Fatal(err)
 	}
-	if !upToDate {
+	if !localUpToDate(t.Context(), root, info) {
 		t.Fatal("clean checkout with matching revision should be up to date")
 	}
 
 	if err := os.WriteFile(filepath.Join(root, "dirty.txt"), []byte("dirty\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	upToDate, err = localUpToDate(t.Context(), root, goBuildInfo{
-		Settings: map[string]string{
-			"vcs.revision": head,
-			"vcs.modified": "false",
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if upToDate {
+	if localUpToDate(t.Context(), root, info) {
 		t.Fatal("dirty checkout should not be up to date")
 	}
 }

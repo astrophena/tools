@@ -21,22 +21,9 @@ import (
 )
 
 func TestGitClone(t *testing.T) {
-	// Require git to be installed for tests.
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not found in PATH")
-	}
-
 	root, remote, _ := newGitRemote(t)
+	h, m := newTestModule(t, root)
 
-	rt := &boot.Runtime{
-		Root: root,
-	}
-	h := testutil.NewTask(t, "test")
-	m := &module{
-		rt: rt,
-	}
-
-	// 1. Initial clone should result in Change.
 	dest := filepath.Join(root, "local")
 	action := h.EmitOne("git.clone", m.clone, starlark.Tuple{
 		starlark.String(remote),
@@ -53,7 +40,6 @@ func TestGitClone(t *testing.T) {
 		t.Errorf("destination .git directory was not created")
 	}
 
-	// 2. Second clone (idempotency check) should result in Skip.
 	action = h.EmitOne("git.clone", m.clone, starlark.Tuple{
 		starlark.String(remote),
 		starlark.String(dest),
@@ -68,19 +54,8 @@ func TestGitClone(t *testing.T) {
 }
 
 func TestGitSync(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not found in PATH")
-	}
-
 	root, remote, _ := newGitRemote(t, "hello\n")
-
-	rt := &boot.Runtime{
-		Root: root,
-	}
-	h := testutil.NewTask(t, "test")
-	m := &module{
-		rt: rt,
-	}
+	h, m := newTestModule(t, root)
 
 	dest := filepath.Join(root, "local")
 	action := h.EmitOne("git.sync", m.sync, nil, []starlark.Tuple{
@@ -108,23 +83,12 @@ func TestGitSync(t *testing.T) {
 }
 
 func TestGitPullAlreadyCurrent(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not found in PATH")
-	}
-
 	root, remote, _ := newGitRemote(t, "hello\n")
 
 	dest := filepath.Join(root, "local")
 	testutil.RunGit(t, root, "clone", remote, dest)
 
-	rt := &boot.Runtime{
-		Root: root,
-	}
-	h := testutil.NewTask(t, "test")
-	m := &module{
-		rt: rt,
-	}
-
+	h, m := newTestModule(t, root)
 	action := h.EmitOne("git.pull", m.pull, starlark.Tuple{starlark.String(dest)}, nil)
 	res, err := action.Apply(t.Context(), false)
 	if err != nil {
@@ -136,20 +100,10 @@ func TestGitPullAlreadyCurrent(t *testing.T) {
 }
 
 func TestGitSyncRevision(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git not found in PATH")
-	}
-
 	root, remote, revisions := newGitRemote(t, "one\n", "two\n")
 	first := revisions[0]
 
-	rt := &boot.Runtime{
-		Root: root,
-	}
-	h := testutil.NewTask(t, "test")
-	m := &module{
-		rt: rt,
-	}
+	h, m := newTestModule(t, root)
 	dest := filepath.Join(root, "local")
 	action := h.EmitOne("git.sync", m.sync, nil, []starlark.Tuple{
 		{starlark.String("url"), starlark.String(remote)},
@@ -180,8 +134,16 @@ func TestGitSyncRevision(t *testing.T) {
 	}
 }
 
+func newTestModule(t *testing.T, root string) (*testutil.TaskHarness, *module) {
+	t.Helper()
+	return testutil.NewTask(t, "test"), &module{rt: &boot.Runtime{Root: root}}
+}
+
 func newGitRemote(t *testing.T, contents ...string) (root, remote string, revisions []string) {
 	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not found in PATH")
+	}
 	root = t.TempDir()
 	remote = filepath.Join(root, "remote")
 	if err := os.Mkdir(remote, 0o755); err != nil {

@@ -2,7 +2,7 @@
 // Use of this source code is governed by the ISC
 // license that can be found in the LICENSE.md file.
 
-// Package rescue provides boot Starlark primitives for rescue system management.
+// Package rescue implements the Starlark rescue module.
 package rescue
 
 import (
@@ -12,7 +12,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -44,8 +43,8 @@ type module struct {
 func (m *module) update(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	var (
 		source string
-		espDir string = "/efi/EFI/Linux"
-		keep   int    = 3
+		espDir = "/efi/EFI/Linux"
+		keep   = 3
 	)
 	if err := starlark.UnpackArgs(
 		b.Name(), args, kwargs,
@@ -99,25 +98,30 @@ func (m *module) update(thread *starlark.Thread, b *starlark.Builtin, args starl
 			if dryRun {
 				return boot.ResultChange, nil
 			}
-			if err := run(ctx, false, src, "mkosi", "build"); err != nil {
+			if err := boot.RunCommand(ctx, src, "mkosi", "build"); err != nil {
 				return "", err
 			}
-			built, err := latestBuiltImage(filepath.Join(src, "mkosi.output"))
+			outputDir := filepath.Join(src, "mkosi.output")
+			builtImages, err := rescueImages(outputDir)
 			if err != nil {
 				return "", err
 			}
+			if len(builtImages) == 0 {
+				return "", fmt.Errorf("no built rescue image found in %s", outputDir)
+			}
+			built := builtImages[0].path
 			target := filepath.Join(esp, filepath.Base(built))
-			if err := run(ctx, m.rt.NeedsSudo(), "", "cp", built, target); err != nil {
+			if err := runSudo(ctx, m.rt, "cp", built, target); err != nil {
 				return "", err
 			}
-			if err := run(ctx, m.rt.NeedsSudo(), "", "sbctl", "sign", "-s", target); err != nil {
-				run(ctx, m.rt.NeedsSudo(), "", "rm", "-f", target)
+			if err := runSudo(ctx, m.rt, "sbctl", "sign", "-s", target); err != nil {
+				runSudo(ctx, m.rt, "rm", "-f", target)
 				return "", err
 			}
 			if err := prune(ctx, m.rt, esp, keep); err != nil {
 				return "", err
 			}
-			if err := pruneOutput(ctx, m.rt, filepath.Join(src, "mkosi.output"), keep); err != nil {
+			if err := pruneOutput(ctx, m.rt, outputDir, keep); err != nil {
 				return "", err
 			}
 			return boot.ResultChange, nil
@@ -154,28 +158,7 @@ func rescueImages(dir string) ([]image, error) {
 	return images, nil
 }
 
-func latestBuiltImage(dir string) (string, error) {
-	matches, err := filepath.Glob(filepath.Join(dir, "arch-linux-rescue_*.efi"))
-	if err != nil {
-		return "", err
-	}
-	if len(matches) == 0 {
-		return "", fmt.Errorf("no built rescue image found in %s", dir)
-	}
-	slices.SortFunc(matches, func(a, b string) int {
-		ai, aerr := os.Stat(a)
-		bi, berr := os.Stat(b)
-		if aerr != nil || berr != nil {
-			return strings.Compare(b, a)
-		}
-		return bi.ModTime().Compare(ai.ModTime())
-	})
-	return matches[0], nil
-}
-
-func sameMonth(a, b time.Time) bool {
-	return a.Year() == b.Year() && a.Month() == b.Month()
-}
+func sameMonth(a, b time.Time) bool { return a.Year() == b.Year() && a.Month() == b.Month() }
 
 func rescuePlanSummary(summary string, images []image, now time.Time) string {
 	if len(images) == 0 {
@@ -190,9 +173,7 @@ func rescuePlanSummary(summary string, images []image, now time.Time) string {
 	)
 }
 
-func monthName(t time.Time) string {
-	return t.Format("January 2006")
-}
+func monthName(t time.Time) string { return t.Format("January 2006") }
 
 func prune(ctx context.Context, rt *boot.Runtime, esp string, keep int) error {
 	if keep <= 0 {
@@ -205,20 +186,33 @@ func prune(ctx context.Context, rt *boot.Runtime, esp string, keep int) error {
 	if len(images) <= keep {
 		return nil
 	}
-	for _, image := range images[keep:] {
-		if err := run(ctx, rt.NeedsSudo(), "", "rm", "-f", image.path); err != nil {
+	for _, img := range images[keep:] {
+		if err := runSudo(ctx, rt, "rm", "-f", img.path); err != nil {
 			return err
 		}
-		run(ctx, rt.NeedsSudo(), "", "sbctl", "remove-file", image.path)
+		runSudo(ctx, rt, "sbctl", "remove-file", img.path)
 	}
 	return nil
 }
 
-var rescueOutputPattern = regexp.MustCompile(`arch-linux-rescue_(\d{12})`)
-
 type outputBuild struct {
 	stamp string
 	paths []string
+}
+
+func rescueOutputStamp(name string) (string, bool) {
+	const prefix = "arch-linux-rescue_"
+	_, rest, ok := strings.Cut(name, prefix)
+	if !ok || len(rest) < 12 {
+		return "", false
+	}
+	stamp := rest[:12]
+	for i := range stamp {
+		if stamp[i] < '0' || stamp[i] > '9' {
+			return "", false
+		}
+	}
+	return stamp, true
 }
 
 func rescueOutputBuilds(dir string) ([]outputBuild, error) {
@@ -234,11 +228,10 @@ func rescueOutputBuilds(dir string) ([]outputBuild, error) {
 		if entry.IsDir() {
 			continue
 		}
-		match := rescueOutputPattern.FindStringSubmatch(entry.Name())
-		if match == nil {
+		stamp, ok := rescueOutputStamp(entry.Name())
+		if !ok {
 			continue
 		}
-		stamp := match[1]
 		builds[stamp] = append(builds[stamp], filepath.Join(dir, entry.Name()))
 	}
 	out := make([]outputBuild, 0, len(builds))
@@ -266,7 +259,7 @@ func pruneOutput(ctx context.Context, rt *boot.Runtime, dir string, keep int) er
 	}
 	for _, build := range builds[keep:] {
 		for _, path := range build.paths {
-			if err := run(ctx, rt.NeedsSudo(), "", "rm", "-f", path); err != nil {
+			if err := runSudo(ctx, rt, "rm", "-f", path); err != nil {
 				return err
 			}
 		}
@@ -274,10 +267,6 @@ func pruneOutput(ctx context.Context, rt *boot.Runtime, dir string, keep int) er
 	return nil
 }
 
-func run(ctx context.Context, sudo bool, dir, name string, args ...string) error {
-	argv := append([]string{name}, args...)
-	if sudo {
-		argv = append([]string{"sudo"}, argv...)
-	}
-	return boot.RunCommand(ctx, dir, argv...)
+func runSudo(ctx context.Context, rt *boot.Runtime, argv ...string) error {
+	return boot.RunCommand(ctx, "", rt.SudoArgv(argv...)...)
 }

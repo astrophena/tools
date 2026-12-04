@@ -2,13 +2,14 @@
 // Use of this source code is governed by the ISC
 // license that can be found in the LICENSE.md file.
 
-// Package packages provides boot Starlark primitives for package managers.
+// Package packages implements the Starlark pkg and pacman modules.
 package packages
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -62,14 +63,14 @@ func (m *module) configure(_ *starlark.Thread, b *starlark.Builtin, args starlar
 }
 
 func (m *module) manager(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-	if len(args) > 0 || len(kwargs) > 0 {
-		return nil, fmt.Errorf("%s: unexpected arguments", b.Name())
+	if err := starlark.UnpackArgs(b.Name(), args, kwargs); err != nil {
+		return nil, err
 	}
 	pm, err := m.resolveManager()
 	if err != nil {
 		return nil, err
 	}
-	return starlark.String(pm.name), nil
+	return starlark.String(pm.name()), nil
 }
 
 func (m *module) install(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
@@ -93,9 +94,9 @@ func (m *module) install(thread *starlark.Thread, b *starlark.Builtin, args star
 	}
 
 	boot.AddAction(thread, boot.Action{
-		Title:        pm.name + " install",
-		Summary:      fmt.Sprintf("install packages with %s: %s", pm.name, strings.Join(names, ", ")),
-		RequiresSudo: pm.requiresSudo,
+		Title:        pm.name() + " install",
+		Summary:      fmt.Sprintf("install packages with %s: %s", pm.name(), strings.Join(names, ", ")),
+		RequiresSudo: m.rt.NeedsSudo(),
 		Apply: func(ctx context.Context, dryRun bool) (boot.Result, error) {
 			m.pkgMu.Lock()
 			defer m.pkgMu.Unlock()
@@ -125,23 +126,23 @@ func (m *module) update(thread *starlark.Thread, b *starlark.Builtin, args starl
 	if err != nil {
 		return nil, err
 	}
-	m.addUpdateActions(thread, pm)
+	m.addUpdateAction(thread, pm)
 	return starlark.None, nil
 }
 
-func (m *module) addUpdateActions(thread *starlark.Thread, pm packageManager) {
-	summary := fmt.Sprintf("update system with %s", pm.name)
+func (m *module) addUpdateAction(thread *starlark.Thread, pm packageManager) {
+	summary := fmt.Sprintf("update system with %s", pm.name())
 	currentSummary := summary
 	var summaryMu sync.Mutex
 	boot.AddAction(thread, boot.Action{
-		Title:   pm.name + " upgrade",
+		Title:   pm.name() + " upgrade",
 		Summary: summary,
 		Describe: func() string {
 			summaryMu.Lock()
 			defer summaryMu.Unlock()
 			return currentSummary
 		},
-		RequiresSudo: pm.requiresSudo,
+		RequiresSudo: m.rt.NeedsSudo(),
 		Apply: func(ctx context.Context, dryRun bool) (boot.Result, error) {
 			m.pkgMu.Lock()
 			defer m.pkgMu.Unlock()
@@ -153,12 +154,9 @@ func (m *module) addUpdateActions(thread *starlark.Thread, pm packageManager) {
 			if len(updates) == 0 {
 				return boot.ResultSkip, nil
 			}
-			var rebootRequired []string
-			if pm.rebootRequired != nil {
-				rebootRequired, err = pm.rebootRequired(ctx, updates)
-				if err != nil {
-					return "", err
-				}
+			rebootRequired, err := pm.rebootRequired(ctx, updates)
+			if err != nil {
+				return "", err
 			}
 			if dryRun {
 				summaryMu.Lock()
@@ -194,14 +192,14 @@ func (m *module) checkExplicitPackages(thread *starlark.Thread, b *starlark.Buil
 		return nil, err
 	}
 	boot.AddAction(thread, boot.Action{
-		Title:   pm.name + " package check",
-		Summary: fmt.Sprintf("check explicit packages with %s", pm.name),
-		Apply: func(ctx context.Context, dryRun bool) (boot.Result, error) {
+		Title:   pm.name() + " package check",
+		Summary: fmt.Sprintf("check explicit packages with %s", pm.name()),
+		Apply: func(ctx context.Context, _ bool) (boot.Result, error) {
 			installed, err := pm.explicit(ctx)
 			if err != nil {
 				return "", err
 			}
-			known := make(map[string]bool)
+			known := make(map[string]bool, len(defined))
 			for _, pkg := range defined {
 				known[pkg] = true
 			}
@@ -230,66 +228,110 @@ func (m *module) resolveManager() (packageManager, error) {
 		return packageManagerByName(m.rt, m.managerName)
 	}
 
-	manager := m.rt.EnvValue("BOOT_PACKAGE_MANAGER")
-	if manager == "" {
-		if _, err := exec.LookPath("pacman"); err == nil {
-			manager = "pacman"
-		} else if _, err := exec.LookPath("apt"); err == nil {
-			manager = "apt"
-		} else if _, err := exec.LookPath("pkg"); err == nil {
-			manager = "apt"
+	name := m.rt.EnvValue("BOOT_PACKAGE_MANAGER")
+	if name == "" {
+		switch {
+		case commandExists("pacman"):
+			name = "pacman"
+		case commandExists("apt"), commandExists("pkg"):
+			name = "apt"
+		}
+	}
+	if name == "" {
+		return nil, errors.New("no supported package manager found")
+	}
+
+	pm, err := packageManagerByName(m.rt, name)
+	if err != nil {
+		return nil, err
+	}
+	m.managerName = name
+	return pm, nil
+}
+
+func commandExists(name string) bool {
+	_, err := exec.LookPath(name)
+	return err == nil
+}
+
+type packageManager interface {
+	name() string
+	missing(ctx context.Context, packages []string) ([]string, error)
+	explicit(ctx context.Context) ([]string, error)
+	install(ctx context.Context, packages []string) error
+	updates(ctx context.Context, dryRun bool) ([]string, error)
+	rebootRequired(ctx context.Context, updates []string) ([]string, error)
+	update(ctx context.Context) error
+}
+
+func packageManagerByName(rt *boot.Runtime, name string) (packageManager, error) {
+	switch name {
+	case "apt":
+		return aptManager{rt: rt}, nil
+	case "pacman":
+		return pacmanManager{rt: rt}, nil
+	default:
+		return nil, fmt.Errorf("unsupported package manager %q", name)
+	}
+}
+
+type aptManager struct {
+	rt *boot.Runtime
+}
+
+func (aptManager) name() string { return "apt" }
+
+func (aptManager) missing(ctx context.Context, packages []string) ([]string, error) {
+	args := append([]string{"-W", "-f=${Package} ${Status}\n"}, packages...)
+	// dpkg-query exits 1 when any package is missing; ignore the exit status.
+	out, _ := exec.CommandContext(ctx, "dpkg-query", args...).CombinedOutput()
+
+	found := make(map[string]bool, len(packages))
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if strings.Contains(line, "install ok installed") {
+			if fields := strings.Fields(line); len(fields) > 0 {
+				found[fields[0]] = true
+			}
 		}
 	}
 
-	if manager != "" {
-		m.managerName = manager
-		return packageManagerByName(m.rt, manager)
+	var missing []string
+	for _, pkg := range packages {
+		if !found[pkg] {
+			missing = append(missing, pkg)
+		}
 	}
-
-	return packageManager{}, errors.New("no supported package manager found")
+	return missing, nil
 }
 
-type packageManager struct {
-	name           string
-	requiresSudo   bool
-	missing        func(context.Context, []string) ([]string, error)
-	explicit       func(context.Context) ([]string, error)
-	installArgv    func([]string) []string
-	updates        func(context.Context, bool) ([]string, error)
-	rebootRequired func(context.Context, []string) ([]string, error)
-	update         func(context.Context) error
+func (aptManager) explicit(ctx context.Context) ([]string, error) {
+	out, err := exec.CommandContext(ctx, "apt-mark", "showmanual").Output()
+	if err != nil {
+		return nil, err
+	}
+	return strings.Fields(string(out)), nil
 }
 
-func (pm packageManager) install(ctx context.Context, packages []string) error {
-	argv := pm.installArgv(packages)
+func (m aptManager) install(ctx context.Context, packages []string) error {
+	argv := m.rt.SudoArgv(append([]string{"apt", "install", "-y"}, packages...)...)
 	return boot.RunCommand(ctx, "", argv...)
 }
 
-func sudoArgs(rt *boot.Runtime, args ...string) []string {
-	if rt.NeedsSudo() {
-		return append([]string{"sudo"}, args...)
-	}
-	return args
-}
-
-func aptUpdates(ctx context.Context, rt *boot.Runtime, dryRun bool) ([]string, error) {
+func (m aptManager) updates(ctx context.Context, dryRun bool) ([]string, error) {
 	// Keep the simulation read-only, including the generated binary caches.
 	argv := []string{
 		"apt-get",
 		"--simulate",
 		"--with-new-pkgs",
-		"-o",
-		"Dir::Cache::pkgcache=",
-		"-o",
-		"Dir::Cache::srcpkgcache=",
+		"-o", "Dir::Cache::pkgcache=",
+		"-o", "Dir::Cache::srcpkgcache=",
 		"upgrade",
 	}
 	if !dryRun {
-		refresh := sudoArgs(rt, "apt-get", "--error-on=any", "update")
-		if err := boot.RunCommand(ctx, "", refresh...); err != nil {
+		if err := boot.RunCommand(ctx, "", m.rt.SudoArgv("apt-get", "--error-on=any", "update")...); err != nil {
 			return nil, err
 		}
-		argv = sudoArgs(rt, argv...)
+		argv = m.rt.SudoArgv(argv...)
 	}
 	out, err := boot.CommandOutput(ctx, "", argv...)
 	if err != nil {
@@ -307,44 +349,80 @@ func aptUpdates(ctx context.Context, rt *boot.Runtime, dryRun bool) ([]string, e
 	return slices.Compact(updates), nil
 }
 
-func pacmanUpdates(ctx context.Context, rt *boot.Runtime, dryRun bool) ([]string, error) {
+func (aptManager) rebootRequired(context.Context, []string) ([]string, error) { return nil, nil }
+
+func (m aptManager) update(ctx context.Context) error {
+	return boot.RunCommand(ctx, "", m.rt.SudoArgv("apt-get", "--with-new-pkgs", "--assume-yes", "upgrade")...)
+}
+
+type pacmanManager struct {
+	rt *boot.Runtime
+}
+
+func (pacmanManager) name() string { return "pacman" }
+
+func (pacmanManager) missing(ctx context.Context, packages []string) ([]string, error) {
+	out, err := exec.CommandContext(ctx, "pacman", append([]string{"-T"}, packages...)...).Output()
+	if err != nil {
+		// pacman -T exits non-zero when dependencies are missing and prints them on stdout.
+		if _, ok := errors.AsType[*exec.ExitError](err); ok && len(strings.TrimSpace(string(out))) > 0 {
+			return strings.Fields(string(out)), nil
+		}
+		return nil, err
+	}
+	return nil, nil
+}
+
+func (pacmanManager) explicit(ctx context.Context) ([]string, error) {
+	out, err := exec.CommandContext(ctx, "pacman", "-Qqen").Output()
+	if err != nil {
+		return nil, err
+	}
+	return strings.Fields(string(out)), nil
+}
+
+func (m pacmanManager) install(ctx context.Context, packages []string) error {
+	argv := m.rt.SudoArgv(append([]string{"pacman", "-S", "--noconfirm", "--needed"}, packages...)...)
+	return boot.RunCommand(ctx, "", argv...)
+}
+
+func (m pacmanManager) updates(ctx context.Context, dryRun bool) ([]string, error) {
 	if dryRun {
 		return pacmanPendingUpdates(ctx, "")
 	}
 
-	// Follow checkupdates' safe-update pattern: synchronize a separate pacman
-	// database, then compare the installed local database against that copy. This
-	// avoids running pacman -Sy against the system database without immediately
-	// upgrading, which can leave the host in a partial-upgrade-prone state.
-	dbpath, err := pacmanCheckDBPath(rt)
+	// Follow checkupdates' pattern: sync a separate pacman database and compare
+	// the system local database against it so we never run pacman -Sy against the
+	// system database without upgrading.
+	dbpath, err := pacmanCheckDBPath(m.rt)
 	if err != nil {
 		return nil, err
 	}
-
 	if err := os.MkdirAll(dbpath, 0o755); err != nil {
 		return nil, err
 	}
 	local := filepath.Join(dbpath, "local")
-	// pacman -Qu needs the installed package database. Like checkupdates, keep
-	// using the system "local" database through a symlink while storing synced
-	// repository databases in boot's cache directory.
-	if _, err := os.Lstat(local); errors.Is(err, os.ErrNotExist) {
-		pacmanDBPath := pacmanSystemDBPath(ctx)
-		if err := os.Symlink(filepath.Join(pacmanDBPath, "local"), local); err != nil {
+	if _, err := os.Lstat(local); errors.Is(err, fs.ErrNotExist) {
+		if err := os.Symlink(filepath.Join(pacmanSystemDBPath(ctx), "local"), local); err != nil {
 			return nil, err
 		}
 	} else if err != nil {
 		return nil, err
 	}
 
-	// Sync only the cached database. fakeroot lets pacman create root-owned
-	// database metadata in the cache without requiring actual privileges.
-	cmd := exec.CommandContext(ctx, "fakeroot", "--", "pacman", "-Sy", "--disable-sandbox-filesystem", "--dbpath", dbpath, "--logfile", os.DevNull)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		return nil, boot.CommandError(cmd.Args, out, err)
+	// fakeroot lets pacman write root-owned metadata in the cached database.
+	if err := boot.RunCommand(ctx, "", "fakeroot", "--", "pacman", "-Sy", "--disable-sandbox-filesystem", "--dbpath", dbpath, "--logfile", os.DevNull); err != nil {
+		return nil, err
 	}
-
 	return pacmanPendingUpdates(ctx, dbpath)
+}
+
+func (pacmanManager) rebootRequired(ctx context.Context, packages []string) ([]string, error) {
+	return pacmanRebootRequired(ctx, packages)
+}
+
+func (m pacmanManager) update(ctx context.Context) error {
+	return boot.RunCommand(ctx, "", m.rt.SudoArgv("pacman", "-Syu", "--noconfirm")...)
 }
 
 func pacmanPendingUpdates(ctx context.Context, dbpath string) ([]string, error) {
@@ -353,11 +431,9 @@ func pacmanPendingUpdates(ctx context.Context, dbpath string) ([]string, error) 
 		args = append(args, "--dbpath", dbpath)
 	}
 	// pacman exits 1 when no upgrades are available.
-	cmd := exec.CommandContext(ctx, "pacman", args...)
-	out, err := cmd.Output()
+	out, err := exec.CommandContext(ctx, "pacman", args...).Output()
 	if err != nil {
-		var exitErr *exec.ExitError
-		if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); !ok || exitErr.ExitCode() != 1 {
 			return nil, err
 		}
 	}
@@ -365,13 +441,11 @@ func pacmanPendingUpdates(ctx context.Context, dbpath string) ([]string, error) 
 	var updates []string
 	for line := range strings.SplitSeq(string(out), "\n") {
 		line = strings.TrimSpace(line)
-		// checkupdates suppresses bracketed pacman notes such as ignored packages;
-		// they are not actionable updates for pkg.update.
+		// Skip bracketed pacman notes such as ignored packages.
 		if line == "" || strings.Contains(line, "[") && strings.Contains(line, "]") {
 			continue
 		}
-		fields := strings.Fields(line)
-		if len(fields) > 0 {
+		if fields := strings.Fields(line); len(fields) > 0 {
 			updates = append(updates, fields[0])
 		}
 	}
@@ -382,8 +456,7 @@ func pacmanRebootRequired(ctx context.Context, packages []string) ([]string, err
 	if len(packages) == 0 {
 		return nil, nil
 	}
-	argv := append([]string{"pacman", "-Ql"}, packages...)
-	out, err := boot.CommandOutput(ctx, "", argv...)
+	out, err := boot.CommandOutput(ctx, "", append([]string{"pacman", "-Ql"}, packages...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -410,134 +483,33 @@ func pacmanRebootRequired(ctx context.Context, packages []string) ([]string, err
 }
 
 func pacmanCheckDBPath(rt *boot.Runtime) (string, error) {
-	cacheHome := ""
+	if cacheHome := rt.EnvValue("XDG_CACHE_HOME"); cacheHome != "" {
+		return filepath.Join(cacheHome, "boot", "pacman"), nil
+	}
+	var home string
 	if rt != nil {
-		cacheHome = rt.EnvValue("XDG_CACHE_HOME")
+		home = rt.Home
 	}
-	if cacheHome == "" {
-		home := ""
-		if rt != nil {
-			home = rt.Home
-		}
-		if home == "" && rt != nil {
-			home = rt.EnvValue("HOME")
-		}
-		if home == "" {
-			var err error
-			home, err = os.UserHomeDir()
-			if err != nil {
-				return "", err
-			}
-		}
-		cacheHome = filepath.Join(home, ".cache")
+	if home == "" {
+		home = rt.EnvValue("HOME")
 	}
-	return filepath.Join(cacheHome, "boot", "pacman"), nil
+	if home == "" {
+		var err error
+		home, err = os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+	}
+	return filepath.Join(home, ".cache", "boot", "pacman"), nil
 }
 
 func pacmanSystemDBPath(ctx context.Context) string {
-	cmd := exec.CommandContext(ctx, "pacman-conf", "DBPath")
-	out, err := cmd.Output()
+	out, err := exec.CommandContext(ctx, "pacman-conf", "DBPath").Output()
 	if err != nil {
 		return "/var/lib/pacman"
 	}
-	path := strings.TrimSpace(string(out))
-	if path == "" {
-		return "/var/lib/pacman"
+	if path := strings.TrimSpace(string(out)); path != "" {
+		return path
 	}
-	return path
-}
-
-func packageManagerByName(rt *boot.Runtime, name string) (packageManager, error) {
-	switch name {
-	case "apt":
-		return packageManager{
-			name:         "apt",
-			requiresSudo: rt.NeedsSudo(),
-			missing: func(ctx context.Context, packages []string) ([]string, error) {
-				// dpkg-query -W -f='${Package} ${Status}\n' pkg1 pkg2 ...
-				args := append([]string{"-W", "-f=${Package} ${Status}\n"}, packages...)
-				cmd := exec.CommandContext(ctx, "dpkg-query", args...)
-				out, _ := cmd.CombinedOutput() // ignore error, as it returns 1 if any package is missing.
-
-				found := make(map[string]bool)
-				lines := strings.SplitSeq(string(out), "\n")
-				for line := range lines {
-					if strings.Contains(line, "install ok installed") {
-						fields := strings.Fields(line)
-						if len(fields) > 0 {
-							found[fields[0]] = true
-						}
-					}
-				}
-
-				var missing []string
-				for _, pkg := range packages {
-					if !found[pkg] {
-						missing = append(missing, pkg)
-					}
-				}
-				return missing, nil
-			},
-			explicit: func(ctx context.Context) ([]string, error) {
-				cmd := exec.CommandContext(ctx, "apt-mark", "showmanual")
-				out, err := cmd.Output()
-				if err != nil {
-					return nil, err
-				}
-				return strings.Fields(string(out)), nil
-			},
-			installArgv: func(packages []string) []string {
-				return sudoArgs(rt, append([]string{"apt", "install", "-y"}, packages...)...)
-			},
-			updates: func(ctx context.Context, dryRun bool) ([]string, error) {
-				return aptUpdates(ctx, rt, dryRun)
-			},
-			update: func(ctx context.Context) error {
-				argv := sudoArgs(rt, "apt-get", "--with-new-pkgs", "--assume-yes", "upgrade")
-				return boot.RunCommand(ctx, "", argv...)
-			},
-		}, nil
-	case "pacman":
-		return packageManager{
-			name:         "pacman",
-			requiresSudo: rt.NeedsSudo(),
-			missing: func(ctx context.Context, packages []string) ([]string, error) {
-				// pacman -T lists missing packages.
-				args := append([]string{"-T"}, packages...)
-				cmd := exec.CommandContext(ctx, "pacman", args...)
-				out, err := cmd.Output()
-				if err != nil {
-					// pacman -T exits non-zero when dependencies are missing and
-					// prints the missing dependency names on stdout.
-					var exitErr *exec.ExitError
-					if errors.As(err, &exitErr) && len(strings.TrimSpace(string(out))) > 0 {
-						return strings.Fields(string(out)), nil
-					}
-					return nil, err
-				}
-				return nil, nil
-			},
-			explicit: func(ctx context.Context) ([]string, error) {
-				cmd := exec.CommandContext(ctx, "pacman", "-Qqen")
-				out, err := cmd.Output()
-				if err != nil {
-					return nil, err
-				}
-				return strings.Fields(string(out)), nil
-			},
-			installArgv: func(packages []string) []string {
-				return sudoArgs(rt, append([]string{"pacman", "-S", "--noconfirm", "--needed"}, packages...)...)
-			},
-			updates: func(ctx context.Context, dryRun bool) ([]string, error) {
-				return pacmanUpdates(ctx, rt, dryRun)
-			},
-			rebootRequired: pacmanRebootRequired,
-			update: func(ctx context.Context) error {
-				args := sudoArgs(rt, "pacman", "-Syu", "--noconfirm")
-				return boot.RunCommand(ctx, "", args...)
-			},
-		}, nil
-	default:
-		return packageManager{}, fmt.Errorf("unsupported package manager %q", name)
-	}
+	return "/var/lib/pacman"
 }

@@ -38,8 +38,8 @@ func (r *Runtime) ResolveTarget(path string) string {
 }
 
 func (r *Runtime) resolvePath(path string) string {
-	if strings.HasPrefix(path, "~/") {
-		return r.ExpandHome(path)
+	if path == "~" || strings.HasPrefix(path, "~/") {
+		return r.expandHome(path)
 	}
 	if filepath.IsAbs(path) {
 		return filepath.Clean(path)
@@ -47,8 +47,10 @@ func (r *Runtime) resolvePath(path string) string {
 	return filepath.Join(r.Root, filepath.FromSlash(path))
 }
 
-// ExpandHome expands a path beginning with ~/ against Runtime.Home.
-func (r *Runtime) ExpandHome(path string) string {
+func (r *Runtime) expandHome(path string) string {
+	if path == "~" {
+		return r.Home
+	}
 	return filepath.Join(r.Home, filepath.FromSlash(strings.TrimPrefix(path, "~/")))
 }
 
@@ -102,10 +104,18 @@ func (r *Runtime) NeedsSudo() bool {
 	return true
 }
 
+// SudoArgv prefixes argv with sudo when the process needs elevated privileges.
+func (r *Runtime) SudoArgv(argv ...string) []string {
+	if r.NeedsSudo() {
+		return append([]string{"sudo"}, argv...)
+	}
+	return argv
+}
+
 // Hostname returns the configured host name, honoring Termux's prefs hostname file.
 func (r *Runtime) Hostname() (string, error) {
 	if r != nil && r.Home != "" {
-		path := r.ExpandHome("~/local/data/termux/hostname")
+		path := r.expandHome("~/local/data/termux/hostname")
 		if data, err := os.ReadFile(path); err == nil {
 			if name := strings.TrimSpace(string(data)); name != "" {
 				return name, nil

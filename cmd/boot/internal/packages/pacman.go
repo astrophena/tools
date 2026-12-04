@@ -5,7 +5,6 @@
 package packages
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -45,12 +44,10 @@ func checkOrphans(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tu
 	boot.AddAction(thread, boot.Action{
 		Title:   "pacman orphans",
 		Summary: "check pacman orphaned packages",
-		Apply: func(ctx context.Context, dryRun bool) (boot.Result, error) {
-			cmd := exec.CommandContext(ctx, "pacman", "-Qtdq")
-			out, err := cmd.Output()
+		Apply: func(ctx context.Context, _ bool) (boot.Result, error) {
+			out, err := exec.CommandContext(ctx, "pacman", "-Qtdq").Output()
 			if err != nil {
-				var exitErr *exec.ExitError
-				if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+				if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() == 1 {
 					return boot.ResultSkip, nil
 				}
 				return "", err
@@ -102,17 +99,21 @@ func (m *module) checkPacnew(thread *starlark.Thread, b *starlark.Builtin, args 
 				}
 			}
 
-			var buf bytes.Buffer
+			var buf strings.Builder
 			fmt.Fprintln(&buf, ".pacnew files found")
-			if len(managed) > 0 {
-				fmt.Fprintln(&buf, "managed by recipe:")
-				fmt.Fprintln(&buf, boot.BulletList(managed))
-				fmt.Fprintln(&buf, pacnewDiffs(ctx, managed))
-			}
-			if len(unmanaged) > 0 {
-				fmt.Fprintln(&buf, "unmanaged:")
-				fmt.Fprintln(&buf, boot.BulletList(unmanaged))
-				fmt.Fprintln(&buf, pacnewDiffs(ctx, unmanaged))
+			for _, section := range []struct {
+				heading string
+				paths   []string
+			}{
+				{"managed by recipe:", managed},
+				{"unmanaged:", unmanaged},
+			} {
+				if len(section.paths) == 0 {
+					continue
+				}
+				fmt.Fprintln(&buf, section.heading)
+				fmt.Fprintln(&buf, boot.BulletList(section.paths))
+				fmt.Fprintln(&buf, pacnewDiffs(ctx, section.paths))
 			}
 			boot.Warn(ctx, buf.String())
 			return boot.ResultSkip, nil
@@ -146,20 +147,19 @@ func pacnewDiffs(ctx context.Context, files []string) string {
 			fmt.Fprintln(&buf, "  (current file does not exist)")
 			continue
 		}
-		cmd := exec.CommandContext(ctx, "diff", "-u", original, path)
-		out, err := cmd.CombinedOutput()
+		out, err := exec.CommandContext(ctx, "diff", "-u", original, path).CombinedOutput()
 		if err != nil {
-			var exitErr *exec.ExitError
-			if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+			if exitErr, ok := errors.AsType[*exec.ExitError](err); !ok || exitErr.ExitCode() != 1 {
 				fmt.Fprintf(&buf, "  (could not diff files: %v)\n", err)
 				continue
 			}
 		}
-		lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
-		if len(lines) == 1 && lines[0] == "" {
+		text := strings.TrimRight(string(out), "\n")
+		if text == "" {
 			fmt.Fprintln(&buf, "  (no differences found)")
 			continue
 		}
+		lines := strings.Split(text, "\n")
 		if len(lines) > maxLines {
 			lines = lines[:maxLines]
 		}

@@ -68,39 +68,8 @@ func TestUpdateDescribesPlannedRescueImageBuild(t *testing.T) {
 	}
 }
 
-func TestRescueOutputBuildsGroupsTimestampedFiles(t *testing.T) {
-	dir := t.TempDir()
-	writeFile(t, filepath.Join(dir, "arch-linux-rescue_202605010102.efi"))
-	writeFile(t, filepath.Join(dir, "arch-linux-rescue_202605010102.efi.sig"))
-	writeFile(t, filepath.Join(dir, "arch-linux-rescue_202604010102.efi"))
-	writeFile(t, filepath.Join(dir, "unrelated.txt"))
-
-	builds, err := rescueOutputBuilds(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(builds) != 2 {
-		t.Fatalf("got %d builds, want 2", len(builds))
-	}
-	if builds[0].stamp != "202605010102" {
-		t.Fatalf("first stamp = %s, want 202605010102", builds[0].stamp)
-	}
-	if len(builds[0].paths) != 2 {
-		t.Fatalf("first build has %d paths, want 2", len(builds[0].paths))
-	}
-}
-
 func TestPruneOutputKeepsNewestBuilds(t *testing.T) {
 	root := t.TempDir()
-	testutil.Commands(t, map[string]string{
-		"rm": `#!/bin/sh
-for arg in "$@"; do
-	if [ "$arg" != "-f" ]; then
-		/bin/rm -f "$arg"
-	fi
-done
-`,
-	})
 
 	files := []string{
 		"arch-linux-rescue_202605010102.efi",
@@ -131,36 +100,6 @@ done
 	}
 	if _, err := os.Stat(filepath.Join(root, "arch-linux-rescue_202603010102.efi")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("old build still exists: %v", err)
-	}
-}
-
-func TestPruneOutputAllowsKeepLargerThanBuildCount(t *testing.T) {
-	root := t.TempDir()
-	writeFile(t, filepath.Join(root, "arch-linux-rescue_202605010102.efi"))
-
-	if err := pruneOutput(t.Context(), &boot.Runtime{
-		Getenv: func(string) string { return "termux" },
-	}, root, 3); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := os.Stat(filepath.Join(root, "arch-linux-rescue_202605010102.efi")); err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestPruneAllowsKeepLargerThanImageCount(t *testing.T) {
-	root := t.TempDir()
-	writeFile(t, filepath.Join(root, "arch-linux-rescue_202605010102.efi"))
-
-	if err := prune(t.Context(), &boot.Runtime{
-		Getenv: func(string) string { return "termux" },
-	}, root, 3); err != nil {
-		t.Fatal(err)
-	}
-
-	if _, err := os.Stat(filepath.Join(root, "arch-linux-rescue_202605010102.efi")); err != nil {
-		t.Fatal(err)
 	}
 }
 

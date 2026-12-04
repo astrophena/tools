@@ -2,12 +2,13 @@
 // Use of this source code is governed by the ISC
 // license that can be found in the LICENSE.md file.
 
-// Package consent provides Starlark actions for interactive user consent.
+// Package consent implements the Starlark consent module.
 package consent
 
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -106,15 +107,12 @@ func ask(ctx context.Context, rt *boot.Runtime, message string, defaultYes bool)
 		fmt.Fprintln(out)
 		return false, canceled
 	}
-	if err != nil && err != io.EOF {
+	if err != nil && !errors.Is(err, io.EOF) {
 		return false, err
 	}
-	answer := strings.ToLower(strings.TrimSpace(line))
-	switch answer {
+	switch strings.ToLower(strings.TrimSpace(line)) {
 	case "y", "yes":
 		return true, nil
-	case "n", "no":
-		return false, nil
 	case "":
 		return defaultYes, nil
 	default:

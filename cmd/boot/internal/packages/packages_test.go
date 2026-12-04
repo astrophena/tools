@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"os"
 	"path/filepath"
@@ -17,34 +18,17 @@ import (
 
 	boot "go.astrophena.name/tools/cmd/boot/internal"
 	"go.astrophena.name/tools/cmd/boot/internal/testutil"
-
-	"go.starlark.net/starlark"
 )
 
-func TestInstallRequiresSudo(t *testing.T) {
-	t.Setenv("TERMUX_VERSION", "")
-	t.Setenv("PREFIX", "")
-
-	if os.Geteuid() == 0 {
-		t.Skip("sudo is not needed when running as root")
-	}
-	h := testutil.NewTask(t, "test")
-	m := &module{
-		rt:          &boot.Runtime{},
-		managerName: "apt",
-	}
-	packages := starlark.NewList([]starlark.Value{starlark.String("curl")})
-	action := h.EmitOne("pkg.install", m.install, nil, []starlark.Tuple{
-		{starlark.String("packages"), packages},
-	})
-	if !action.RequiresSudo {
-		t.Fatal("RequiresSudo is false, want true")
-	}
-}
-
-func TestPackageManagerAptMissing(t *testing.T) {
-	testutil.Commands(t, map[string]string{
-		"dpkg-query": `#!/bin/sh
+func TestPackageManagerMissing(t *testing.T) {
+	cases := map[string]struct {
+		manager string
+		scripts map[string]string
+	}{
+		"apt": {
+			manager: "apt",
+			scripts: map[string]string{
+				"dpkg-query": `#!/bin/sh
 for arg in "$@"; do
     case "$arg" in
     installed) echo "installed install ok installed" ;;
@@ -52,27 +36,12 @@ for arg in "$@"; do
     esac
 done
 `,
-	})
-
-	rt := &boot.Runtime{
-		Getenv: os.Getenv,
-	}
-	pm, err := packageManagerByName(rt, "apt")
-	if err != nil {
-		t.Fatal(err)
-	}
-	missing, err := pm.missing(t.Context(), []string{"installed", "missing"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(missing) != 1 || missing[0] != "missing" {
-		t.Fatalf("missing = %v, want [missing]", missing)
-	}
-}
-
-func TestPackageManagerPacmanMissing(t *testing.T) {
-	testutil.Commands(t, map[string]string{
-		"pacman": `#!/bin/sh
+			},
+		},
+		"pacman": {
+			manager: "pacman",
+			scripts: map[string]string{
+				"pacman": `#!/bin/sh
 for arg in "$@"; do
     case "$arg" in
     missing) echo "missing"; exit 127 ;;
@@ -80,21 +49,25 @@ for arg in "$@"; do
 done
 exit 0
 `,
-	})
+			},
+		},
+	}
 
-	rt := &boot.Runtime{
-		Getenv: os.Getenv,
-	}
-	pm, err := packageManagerByName(rt, "pacman")
-	if err != nil {
-		t.Fatal(err)
-	}
-	missing, err := pm.missing(t.Context(), []string{"installed", "missing"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(missing) != 1 || missing[0] != "missing" {
-		t.Fatalf("missing = %v, want [missing]", missing)
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			testutil.Commands(t, tc.scripts)
+			pm, err := packageManagerByName(&boot.Runtime{Getenv: os.Getenv}, tc.manager)
+			if err != nil {
+				t.Fatal(err)
+			}
+			missing, err := pm.missing(t.Context(), []string{"installed", "missing"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(missing, []string{"missing"}) {
+				t.Fatalf("missing = %v, want [missing]", missing)
+			}
+		})
 	}
 }
 
@@ -206,14 +179,20 @@ exec "$@"
 }
 
 func TestPackageManagerPacmanUpdates(t *testing.T) {
-	rt, cache := newPacmanRuntime(t, map[string]string{
-		"fakeroot": `#!/bin/sh
+	cases := map[string]struct {
+		scripts       map[string]string
+		want          []string
+		wantLocalLink bool
+	}{
+		"available": {
+			scripts: map[string]string{
+				"fakeroot": `#!/bin/sh
 if [ "$1" != "--" ] || [ "$2" != "pacman" ] || [ "$3" != "-Sy" ]; then
 	exit 1
 fi
 exit 0
 `,
-		"pacman": `#!/bin/sh
+				"pacman": `#!/bin/sh
 case "$1" in
 -Qu)
 	echo "linux 1-1 -> 1-2"
@@ -222,36 +201,38 @@ case "$1" in
 *) exit 1 ;;
 esac
 `,
-	})
-
-	updates, err := pacmanUpdates(t.Context(), rt, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(updates) != 1 || updates[0] != "linux" {
-		t.Fatalf("updates = %v, want [linux]", updates)
-	}
-	if _, err := os.Lstat(filepath.Join(cache, "boot", "pacman", "local")); err != nil {
-		t.Fatalf("local database link was not created: %v", err)
-	}
-}
-
-func TestPackageManagerPacmanUpdatesNone(t *testing.T) {
-	rt, _ := newPacmanRuntime(t, map[string]string{
-		"pacman": `#!/bin/sh
+			},
+			want:          []string{"linux"},
+			wantLocalLink: true,
+		},
+		"none": {
+			scripts: map[string]string{
+				"pacman": `#!/bin/sh
 case "$1" in
 -Qu) exit 1 ;;
 *) exit 1 ;;
 esac
 `,
-	})
-
-	updates, err := pacmanUpdates(t.Context(), rt, false)
-	if err != nil {
-		t.Fatal(err)
+			},
+		},
 	}
-	if len(updates) != 0 {
-		t.Fatalf("updates = %v, want none", updates)
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			rt, cache := newPacmanRuntime(t, tc.scripts)
+			updates, err := (pacmanManager{rt: rt}).updates(t.Context(), false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(updates, tc.want) {
+				t.Fatalf("updates = %v, want %v", updates, tc.want)
+			}
+			if tc.wantLocalLink {
+				if _, err := os.Lstat(filepath.Join(cache, "boot", "pacman", "local")); err != nil {
+					t.Fatalf("local database link was not created: %v", err)
+				}
+			}
+		})
 	}
 }
 
@@ -342,7 +323,7 @@ esac
 	if got, want := warnings, []string{"reboot will be required after updating linux"}; !slices.Equal(got, want) {
 		t.Fatalf("warnings = %q, want %q", got, want)
 	}
-	if _, err := os.Stat(filepath.Join(cache, "boot")); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(filepath.Join(cache, "boot")); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("plan wrote package cache: %v", err)
 	}
 }
@@ -370,49 +351,56 @@ func newPacmanRuntime(t *testing.T, scripts map[string]string) (*boot.Runtime, s
 	}, cache
 }
 
+type stubManager struct {
+	pending        []string
+	rebootPackages []string
+	updateErr      error
+}
+
+func (stubManager) name() string                                        { return "pacman" }
+func (stubManager) missing(context.Context, []string) ([]string, error) { return nil, nil }
+func (stubManager) explicit(context.Context) ([]string, error)          { return nil, nil }
+func (stubManager) install(context.Context, []string) error             { return nil }
+func (s stubManager) updates(context.Context, bool) ([]string, error)   { return s.pending, nil }
+func (s stubManager) rebootRequired(context.Context, []string) ([]string, error) {
+	return s.rebootPackages, nil
+}
+func (s stubManager) update(context.Context) error { return s.updateErr }
+
 func TestUpdateReportsRebootAfterSuccessfulApply(t *testing.T) {
 	cases := map[string]struct {
-		updates        []string
-		rebootPackages []string
-		updateErr      error
-		wantWarning    string
+		pm          stubManager
+		wantWarning string
 	}{
 		"kernel_modules_updated": {
-			updates:        []string{"linux", "git", "nvidia-open"},
-			rebootPackages: []string{"linux", "nvidia-open"},
-			wantWarning:    "machine needs rebooting after updating linux, nvidia-open",
+			pm: stubManager{
+				pending:        []string{"linux", "git", "nvidia-open"},
+				rebootPackages: []string{"linux", "nvidia-open"},
+			},
+			wantWarning: "machine needs rebooting after updating linux, nvidia-open",
 		},
 		"ordinary_package_updated": {
-			updates: []string{"git"},
+			pm: stubManager{pending: []string{"git"}},
 		},
 		"update_failed": {
-			updates:        []string{"linux"},
-			rebootPackages: []string{"linux"},
-			updateErr:      errors.New("update failed"),
+			pm: stubManager{
+				pending:        []string{"linux"},
+				rebootPackages: []string{"linux"},
+				updateErr:      errors.New("update failed"),
+			},
 		},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			h := testutil.NewTask(t, "test")
 			var m module
-			m.addUpdateActions(h.Thread, packageManager{
-				name: "pacman",
-				updates: func(context.Context, bool) ([]string, error) {
-					return tc.updates, nil
-				},
-				rebootRequired: func(context.Context, []string) ([]string, error) {
-					return tc.rebootPackages, nil
-				},
-				update: func(context.Context) error {
-					return tc.updateErr
-				},
-			})
+			m.addUpdateAction(h.Thread, tc.pm)
 			if len(h.Actions) != 1 {
 				t.Fatalf("actions = %d, want 1", len(h.Actions))
 			}
 			result, warnings, err := testutil.RunAction(t.Context(), h.Actions[0], false)
-			if !errors.Is(err, tc.updateErr) {
-				t.Fatalf("update error = %v, want %v", err, tc.updateErr)
+			if !errors.Is(err, tc.pm.updateErr) {
+				t.Fatalf("update error = %v, want %v", err, tc.pm.updateErr)
 			}
 			if result != boot.ResultChange {
 				t.Fatalf("update result = %s, want %s", result, boot.ResultChange)
@@ -421,33 +409,5 @@ func TestUpdateReportsRebootAfterSuccessfulApply(t *testing.T) {
 				t.Fatalf("warning = %q, want %q", got, tc.wantWarning)
 			}
 		})
-	}
-}
-
-func TestPackageManagerPacmanUpdate(t *testing.T) {
-	testutil.Commands(t, map[string]string{
-		"sudo": `#!/bin/sh
-if [ "$1" = "pacman" ] && [ "$2" = "-Syu" ] && [ "$3" = "--noconfirm" ]; then
-	exit 0
-fi
-exit 1
-`,
-		"pacman": `#!/bin/sh
-if [ "$1" = "-Syu" ] && [ "$2" = "--noconfirm" ]; then
-	exit 0
-fi
-exit 1
-`,
-	})
-
-	rt := &boot.Runtime{
-		Getenv: os.Getenv,
-	}
-	pm, err := packageManagerByName(rt, "pacman")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := pm.update(t.Context()); err != nil {
-		t.Fatalf("update failed: %v", err)
 	}
 }

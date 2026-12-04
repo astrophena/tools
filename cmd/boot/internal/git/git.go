@@ -2,7 +2,7 @@
 // Use of this source code is governed by the ISC
 // license that can be found in the LICENSE.md file.
 
-// Package git provides boot Starlark primitives for Git repositories.
+// Package git implements the Starlark git module.
 package git
 
 import (
@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -45,14 +44,15 @@ type module struct {
 }
 
 func (m *module) lockRepo(dst string) func() {
+	dst = filepath.Clean(dst)
 	m.mu.Lock()
 	if m.repos == nil {
 		m.repos = make(map[string]*sync.Mutex)
 	}
-	lock := m.repos[filepath.Clean(dst)]
+	lock := m.repos[dst]
 	if lock == nil {
 		lock = new(sync.Mutex)
-		m.repos[filepath.Clean(dst)] = lock
+		m.repos[dst] = lock
 	}
 	m.mu.Unlock()
 
@@ -62,6 +62,10 @@ func (m *module) lockRepo(dst string) func() {
 
 func (m *module) sync(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	return m.cloneOrSync(thread, b, args, kwargs, "sync")
+}
+
+func (m *module) clone(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+	return m.cloneOrSync(thread, b, args, kwargs, "clone")
 }
 
 func (m *module) pull(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
@@ -74,7 +78,7 @@ func (m *module) pull(thread *starlark.Thread, b *starlark.Builtin, args starlar
 
 	boot.AddAction(thread, boot.Action{
 		Title:      "git pull " + filepath.Base(dst),
-		Summary:    fmt.Sprintf("git pull %s", dst),
+		Summary:    "git pull " + dst,
 		Concurrent: true,
 		Apply: func(ctx context.Context, dryRun bool) (boot.Result, error) {
 			unlock := m.lockRepo(dst)
@@ -82,6 +86,8 @@ func (m *module) pull(thread *starlark.Thread, b *starlark.Builtin, args starlar
 
 			if _, err := os.Stat(filepath.Join(dst, ".git")); errors.Is(err, fs.ErrNotExist) {
 				return "", fmt.Errorf("not a git repository: %s", dst)
+			} else if err != nil {
+				return "", err
 			}
 
 			return updateRepository(ctx, dst, "", dryRun)
@@ -89,10 +95,6 @@ func (m *module) pull(thread *starlark.Thread, b *starlark.Builtin, args starlar
 	})
 
 	return starlark.None, nil
-}
-
-func (m *module) clone(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-	return m.cloneOrSync(thread, b, args, kwargs, "clone")
 }
 
 func (m *module) cloneOrSync(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple, verb string) (starlark.Value, error) {
@@ -177,14 +179,16 @@ func updateRepository(ctx context.Context, dst, revision string, dryRun bool) (b
 	return fastForward(ctx, dst)
 }
 
+func runGit(ctx context.Context, dst string, args ...string) error {
+	return boot.RunCommand(ctx, "", append([]string{"git", "-C", dst}, args...)...)
+}
+
 func hasUpstream(ctx context.Context, dst string) bool {
-	cmd := exec.CommandContext(ctx, "git", "-C", dst, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
-	return cmd.Run() == nil
+	return runGit(ctx, dst, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}") == nil
 }
 
 func fastForward(ctx context.Context, dst string) (boot.Result, error) {
-	cmd := exec.CommandContext(ctx, "git", "-C", dst, "fetch", "--prune", "origin")
-	if err := boot.RunCmd(cmd); err != nil {
+	if err := runGit(ctx, dst, "fetch", "--prune", "origin"); err != nil {
 		return "", err
 	}
 
@@ -196,8 +200,7 @@ func fastForward(ctx context.Context, dst string) (boot.Result, error) {
 		return boot.ResultSkip, nil
 	}
 
-	cmd = exec.CommandContext(ctx, "git", "-C", dst, "pull", "--ff-only")
-	if err := boot.RunCmd(cmd); err != nil {
+	if err := runGit(ctx, dst, "pull", "--ff-only"); err != nil {
 		return "", err
 	}
 
@@ -228,14 +231,13 @@ func cloneRepository(ctx context.Context, url, dst, revision string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, "git", "clone", url, dst)
-	if err := boot.RunCmd(cmd); err != nil {
+	if err := boot.RunCommand(ctx, "", "git", "clone", url, dst); err != nil {
 		return err
 	}
 	if revision == "" {
 		return nil
 	}
-	return checkoutRevision(ctx, dst, revision)
+	return runGit(ctx, dst, "checkout", "--detach", revision)
 }
 
 func isDirty(ctx context.Context, dst string) (bool, error) {
@@ -251,39 +253,25 @@ func syncRevision(ctx context.Context, dst, revision string, dryRun bool) (boot.
 	if err != nil {
 		return "", err
 	}
-	resolved, err := resolveRevision(ctx, dst, revision)
+	resolved, err := gitRevision(ctx, dst, revision+"^{commit}")
 	if err == nil && current == resolved {
 		return boot.ResultSkip, nil
 	}
 	if dryRun {
 		return boot.ResultChange, nil
 	}
-	if err := fetchRepository(ctx, dst); err != nil {
+	if err := runGit(ctx, dst, "fetch", "--tags", "--prune", "origin"); err != nil {
 		return "", err
 	}
-	resolved, err = resolveRevision(ctx, dst, revision)
+	resolved, err = gitRevision(ctx, dst, revision+"^{commit}")
 	if err != nil {
 		return "", err
 	}
 	if current == resolved {
 		return boot.ResultSkip, nil
 	}
-	if err := checkoutRevision(ctx, dst, resolved); err != nil {
+	if err := runGit(ctx, dst, "checkout", "--detach", resolved); err != nil {
 		return "", err
 	}
 	return boot.ResultChange, nil
-}
-
-func fetchRepository(ctx context.Context, dst string) error {
-	cmd := exec.CommandContext(ctx, "git", "-C", dst, "fetch", "--tags", "--prune", "origin")
-	return boot.RunCmd(cmd)
-}
-
-func checkoutRevision(ctx context.Context, dst, revision string) error {
-	cmd := exec.CommandContext(ctx, "git", "-C", dst, "checkout", "--detach", revision)
-	return boot.RunCmd(cmd)
-}
-
-func resolveRevision(ctx context.Context, dst, revision string) (string, error) {
-	return gitRevision(ctx, dst, revision+"^{commit}")
 }

@@ -2,7 +2,7 @@
 // Use of this source code is governed by the ISC
 // license that can be found in the LICENSE.md file.
 
-// Package flatpak provides boot Starlark primitives for Flatpak packages.
+// Package flatpak implements the Starlark flatpak module.
 package flatpak
 
 import (

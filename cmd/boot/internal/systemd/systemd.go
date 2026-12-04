@@ -2,7 +2,7 @@
 // Use of this source code is governed by the ISC
 // license that can be found in the LICENSE.md file.
 
-// Package systemd provides boot Starlark primitives for systemd services.
+// Package systemd implements the Starlark systemd module.
 package systemd
 
 import (
@@ -69,17 +69,13 @@ func (m *module) unit(thread *starlark.Thread, b *starlark.Builtin, user bool, a
 		Summary:      "systemd " + scopeName(user) + " unit " + name,
 		RequiresSudo: !user && m.rt.NeedsSudo(),
 		Apply: func(ctx context.Context, dryRun bool) (boot.Result, error) {
-			needsChange := false
-			needsReload := false
-			needsEnable := false
-			needsStart := false
+			var needsReload, needsEnable, needsStart bool
 			if daemonReload {
 				var err error
 				needsReload, err = unitNeedsReload(ctx, m.rt, user, name)
 				if err != nil {
 					return "", err
 				}
-				needsChange = needsChange || needsReload
 			}
 			if enabled {
 				ok, err := systemctlQuiet(ctx, m.rt, user, "is-enabled", name)
@@ -87,7 +83,6 @@ func (m *module) unit(thread *starlark.Thread, b *starlark.Builtin, user bool, a
 					return "", err
 				}
 				needsEnable = !ok
-				needsChange = needsChange || needsEnable
 			}
 			if started {
 				ok, err := systemctlQuiet(ctx, m.rt, user, "is-active", name)
@@ -95,9 +90,8 @@ func (m *module) unit(thread *starlark.Thread, b *starlark.Builtin, user bool, a
 					return "", err
 				}
 				needsStart = !ok
-				needsChange = needsChange || needsStart
 			}
-			if !needsChange {
+			if !needsReload && !needsEnable && !needsStart {
 				return boot.ResultSkip, nil
 			}
 			if dryRun {
@@ -125,23 +119,18 @@ func (m *module) unit(thread *starlark.Thread, b *starlark.Builtin, user bool, a
 }
 
 func unitNeedsReload(ctx context.Context, rt *boot.Runtime, user bool, name string) (bool, error) {
-	cmd := systemctlCommand(ctx, rt, user, false, "show", name, "--property=NeedDaemonReload", "--value")
-	out, err := cmd.CombinedOutput()
+	argv := systemctlArgv(rt, user, false, "show", name, "--property=NeedDaemonReload", "--value")
+	out, err := boot.CommandOutput(ctx, "", argv...)
 	if err != nil {
-		return false, boot.CommandError(cmd.Args, out, err)
+		return false, err
 	}
-	switch strings.TrimSpace(string(out)) {
-	case "yes":
-		return true, nil
-	case "no", "":
-		return false, nil
-	default:
-		return true, nil
-	}
+	s := strings.TrimSpace(string(out))
+	return s != "no" && s != "", nil
 }
 
 func systemctlQuiet(ctx context.Context, rt *boot.Runtime, user bool, args ...string) (bool, error) {
-	cmd := systemctlCommand(ctx, rt, user, false, args...)
+	argv := systemctlArgv(rt, user, false, args...)
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		return true, nil
@@ -156,8 +145,7 @@ func systemctlQuiet(ctx context.Context, rt *boot.Runtime, user bool, args ...st
 }
 
 func isSystemctlInactiveStatus(out []byte) bool {
-	status := strings.TrimSpace(string(out))
-	switch status {
+	switch strings.TrimSpace(string(out)) {
 	case "disabled", "inactive", "failed", "not-found", "unknown":
 		return true
 	}
@@ -165,23 +153,19 @@ func isSystemctlInactiveStatus(out []byte) bool {
 }
 
 func runSystemctl(ctx context.Context, rt *boot.Runtime, user bool, args ...string) error {
-	cmd := systemctlCommand(ctx, rt, user, true, args...)
-	out, err := cmd.CombinedOutput()
-	if err == nil {
-		return nil
-	}
-	return boot.CommandError(cmd.Args, out, err)
+	return boot.RunCommand(ctx, "", systemctlArgv(rt, user, true, args...)...)
 }
 
-func systemctlCommand(ctx context.Context, rt *boot.Runtime, user, write bool, args ...string) *exec.Cmd {
+func systemctlArgv(rt *boot.Runtime, user, write bool, args ...string) []string {
 	argv := []string{"systemctl"}
 	if user {
 		argv = append(argv, "--user")
-	} else if write && rt.NeedsSudo() {
-		argv = []string{"sudo", "systemctl"}
 	}
 	argv = append(argv, args...)
-	return exec.CommandContext(ctx, argv[0], argv[1:]...)
+	if !user && write {
+		argv = rt.SudoArgv(argv...)
+	}
+	return argv
 }
 
 func scopeName(user bool) string {

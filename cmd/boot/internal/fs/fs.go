@@ -2,20 +2,16 @@
 // Use of this source code is governed by the ISC
 // license that can be found in the LICENSE.md file.
 
-// Package fs provides boot Starlark primitives for idempotent filesystem changes.
+// Package fs implements the Starlark fs module.
 package fs
 
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -161,21 +157,17 @@ func (m *module) syncTree(thread *starlark.Thread, b *starlark.Builtin, args sta
 				return boot.ResultChange, nil
 			}
 
-			args := syncTreeArgs(owner, group)
-			changed, err := syncTreeChanged(ctx, m.rt, sudo, args, src, dst)
+			out, err := boot.CommandOutput(ctx, "", rsyncArgv(m.rt, sudo, true, owner, group, src, dst)...)
 			if err != nil {
 				return "", err
 			}
-			if !changed {
+			if len(bytes.TrimSpace(out)) == 0 {
 				return boot.ResultSkip, nil
 			}
 			if dryRun {
 				return boot.ResultChange, nil
 			}
-
-			args = append(args, withTrailingSeparator(src), withTrailingSeparator(dst))
-			cmd := rsyncCommand(ctx, m.rt, sudo, args)
-			if err := boot.RunCmd(cmd); err != nil {
+			if err := boot.RunCommand(ctx, "", rsyncArgv(m.rt, sudo, false, owner, group, src, dst)...); err != nil {
 				return "", err
 			}
 			return boot.ResultChange, nil
@@ -184,25 +176,22 @@ func (m *module) syncTree(thread *starlark.Thread, b *starlark.Builtin, args sta
 	return starlark.None, nil
 }
 
-func syncTreeArgs(owner, group string) []string {
-	// Directory mtimes change as files are added or removed outside the recipe; do
-	// not let that churn make otherwise synchronized trees look non-idempotent.
-	args := []string{"-a", "--omit-dir-times"}
+func rsyncArgv(rt *boot.Runtime, sudo, dryRun bool, owner, group, src, dst string) []string {
+	// Omit directory mtimes so unrelated file churn in target directories does
+	// not trigger false changes.
+	flags := "-a"
+	if dryRun {
+		flags = "-ani"
+	}
+	argv := []string{"rsync", flags, "--omit-dir-times"}
 	if owner != "" || group != "" {
-		args = append(args, "--chown="+owner+":"+group)
+		argv = append(argv, "--chown="+owner+":"+group)
 	}
-	return args
-}
-
-func syncTreeChanged(ctx context.Context, rt *boot.Runtime, sudo bool, args []string, src, dst string) (bool, error) {
-	checkArgs := append([]string{"-ani"}, args[1:]...)
-	checkArgs = append(checkArgs, withTrailingSeparator(src), withTrailingSeparator(dst))
-	checkCmd := rsyncCommand(ctx, rt, sudo, checkArgs)
-	out, err := checkCmd.CombinedOutput()
-	if err != nil {
-		return false, boot.CommandError(checkCmd.Args, out, err)
+	argv = append(argv, withTrailingSeparator(src), withTrailingSeparator(dst))
+	if sudo {
+		argv = rt.SudoArgv(argv...)
 	}
-	return len(bytes.TrimSpace(out)) > 0, nil
+	return argv
 }
 
 func withTrailingSeparator(path string) string {
@@ -212,18 +201,11 @@ func withTrailingSeparator(path string) string {
 	return path + string(os.PathSeparator)
 }
 
-func rsyncCommand(ctx context.Context, rt *boot.Runtime, sudo bool, args []string) *exec.Cmd {
-	if sudo && rt.NeedsSudo() {
-		return exec.CommandContext(ctx, "sudo", append([]string{"rsync"}, args...)...)
-	}
-	return exec.CommandContext(ctx, "rsync", args...)
-}
-
 func (m *module) file(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	var (
 		path    string
 		content string
-		mode    int = 0o644
+		mode    = 0o644
 	)
 	if err := starlark.UnpackArgs(
 		b.Name(), args, kwargs,
@@ -277,7 +259,7 @@ func (m *module) template(thread *starlark.Thread, b *starlark.Builtin, args sta
 		path   string
 		text   string
 		values *starlark.Dict
-		mode   int = 0o644
+		mode   = 0o644
 	)
 	if err := starlark.UnpackArgs(
 		b.Name(), args, kwargs,
@@ -301,6 +283,7 @@ func (m *module) template(thread *starlark.Thread, b *starlark.Builtin, args sta
 }
 
 func renderTemplate(text string, values *starlark.Dict) (string, error) {
+	pairs := make([]string, 0, values.Len()*2)
 	for _, key := range values.Keys() {
 		name, ok := starlark.AsString(key)
 		if !ok {
@@ -311,29 +294,24 @@ func renderTemplate(text string, values *starlark.Dict) (string, error) {
 		if !ok {
 			replacement = value.String()
 		}
-		text = strings.ReplaceAll(text, "{{"+name+"}}", replacement)
+		pairs = append(pairs, "{{"+name+"}}", replacement)
 	}
-	return text, nil
+	return strings.NewReplacer(pairs...).Replace(text), nil
 }
 
-func (m *module) sha256(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+func (m *module) sha256(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	var path string
 	if err := starlark.UnpackArgs(b.Name(), args, kwargs, "path", &path); err != nil {
 		return nil, err
 	}
-	f, err := os.Open(m.rt.ResolveTarget(path))
+	sum, err := boot.FileSHA256(m.rt.ResolveTarget(path))
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return nil, err
-	}
-	return starlark.String(hex.EncodeToString(h.Sum(nil))), nil
+	return starlark.String(sum), nil
 }
 
-func (m *module) newer(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+func (m *module) newer(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	var source, target string
 	if err := starlark.UnpackArgs(b.Name(), args, kwargs, "source", &source, "target", &target); err != nil {
 		return nil, err
@@ -367,7 +345,7 @@ func (m *module) dir(thread *starlark.Thread, b *starlark.Builtin, args starlark
 			case err == nil && info.IsDir():
 				return boot.ResultSkip, nil
 			case err == nil:
-				return "", fmt.Errorf("exists and is not a directory")
+				return "", errors.New("exists and is not a directory")
 			case !errors.Is(err, fs.ErrNotExist):
 				return "", err
 			case dryRun:
@@ -433,20 +411,15 @@ func (m *module) symlink(thread *starlark.Thread, b *starlark.Builtin, args star
 }
 
 func replacePath(path string, backup bool) error {
-	info, err := os.Lstat(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if backup {
-		return os.Rename(path, backupPath(path))
-	}
-	if info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+	if !backup {
 		return os.RemoveAll(path)
 	}
-	return os.Remove(path)
+	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	return os.Rename(path, backupPath(path))
 }
 
 func backupPath(path string) string {

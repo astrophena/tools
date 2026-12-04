@@ -7,7 +7,11 @@ package internal
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"strings"
 )
@@ -16,16 +20,8 @@ import (
 func RunCommand(ctx context.Context, dir string, argv ...string) error {
 	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
-	return RunCmd(cmd)
-}
-
-// RunCmd runs cmd and includes combined output in returned errors.
-func RunCmd(cmd *exec.Cmd) error {
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
-	if err := cmd.Run(); err != nil {
-		return CommandError(cmd.Args, buf.Bytes(), err)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return CommandError(cmd.Args, out, err)
 	}
 	return nil
 }
@@ -51,4 +47,19 @@ func CommandError(argv []string, out []byte, err error) error {
 		return fmt.Errorf("%s failed: %w", strings.Join(argv, " "), err)
 	}
 	return fmt.Errorf("%s failed: %w:\n%s", strings.Join(argv, " "), err, msg)
+}
+
+// FileSHA256 returns the lowercase hex SHA-256 digest of the file at path.
+func FileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }

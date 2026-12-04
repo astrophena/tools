@@ -2,7 +2,7 @@
 // Use of this source code is governed by the ISC
 // license that can be found in the LICENSE.md file.
 
-// Package env provides boot Starlark primitives for environment variables.
+// Package env implements the Starlark env module.
 package env
 
 import (
@@ -26,7 +26,7 @@ func Module(rt *boot.Runtime) *starlarkstruct.Module {
 	return &starlarkstruct.Module{
 		Name: "env",
 		Members: starlark.StringDict{
-			"command_exists": starlark.NewBuiltin("env.command_exists", m.commandExists),
+			"command_exists": starlark.NewBuiltin("env.command_exists", commandExists),
 			"get":            starlark.NewBuiltin("env.get", m.get),
 			"hostname":       starlark.NewBuiltin("env.hostname", m.hostname),
 			"load_dir":       starlark.NewBuiltin("env.load_dir", m.loadDir),
@@ -34,7 +34,7 @@ func Module(rt *boot.Runtime) *starlarkstruct.Module {
 	}
 }
 
-func (m *module) commandExists(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+func commandExists(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	var name string
 	if err := starlark.UnpackArgs(b.Name(), args, kwargs, "name", &name); err != nil {
 		return nil, err
@@ -47,7 +47,7 @@ type module struct {
 	rt *boot.Runtime
 }
 
-func (m *module) get(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+func (m *module) get(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	var (
 		key        string
 		defaultVal string
@@ -67,7 +67,7 @@ func (m *module) get(thread *starlark.Thread, b *starlark.Builtin, args starlark
 	return starlark.String(val), nil
 }
 
-func (m *module) hostname(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+func (m *module) hostname(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	if err := starlark.UnpackArgs(b.Name(), args, kwargs); err != nil {
 		return nil, err
 	}
@@ -79,7 +79,7 @@ func (m *module) hostname(thread *starlark.Thread, b *starlark.Builtin, args sta
 	return starlark.String(name), nil
 }
 
-func (m *module) loadDir(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+func (m *module) loadDir(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	var path string
 	if err := starlark.UnpackArgs(b.Name(), args, kwargs, "path", &path); err != nil {
 		return nil, err
@@ -115,9 +115,7 @@ func loadFile(rt *boot.Runtime, path string) error {
 		key = strings.TrimSpace(key)
 		value = strings.TrimSpace(value)
 		value = strings.Trim(value, `"'`)
-		value = os.Expand(value, func(name string) string {
-			return rt.EnvValue(name)
-		})
+		value = os.Expand(value, rt.EnvValue)
 		if err := rt.SetEnv(key, value); err != nil {
 			return err
 		}

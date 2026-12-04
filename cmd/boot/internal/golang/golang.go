@@ -2,10 +2,11 @@
 // Use of this source code is governed by the ISC
 // license that can be found in the LICENSE.md file.
 
-// Package golang provides boot Starlark primitives for Go tool installation.
+// Package golang implements the Starlark go module.
 package golang
 
 import (
+	"cmp"
 	"context"
 	"debug/buildinfo"
 	"errors"
@@ -13,7 +14,6 @@ import (
 	"io/fs"
 	"net/http"
 	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
@@ -27,12 +27,16 @@ import (
 	modulepkg "golang.org/x/mod/module"
 )
 
-var goProxyURL = "https://proxy.golang.org"
+const (
+	defaultProxyURL = "https://proxy.golang.org"
+	defaultLDFlags  = "-s -w -buildid="
+)
 
 // Module returns the Starlark go module.
 func Module(rt *boot.Runtime) *starlarkstruct.Module {
 	m := &module{
-		rt: rt,
+		rt:       rt,
+		proxyURL: defaultProxyURL,
 	}
 	return &starlarkstruct.Module{
 		Name: "go",
@@ -44,15 +48,25 @@ func Module(rt *boot.Runtime) *starlarkstruct.Module {
 }
 
 type module struct {
-	rt *boot.Runtime
+	rt       *boot.Runtime
+	proxyURL string
+}
+
+type installSpec struct {
+	pkg          string
+	cwd          string
+	ldflags      string
+	trimpath     bool
+	conditionDir string
+	requireDir   bool
 }
 
 func (m *module) install(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	var (
 		packages *starlark.List
 		cwd      string
-		ldflags  string = "-s -w -buildid="
-		trimpath bool   = true
+		ldflags  = defaultLDFlags
+		trimpath = true
 	)
 	if err := starlark.UnpackArgs(
 		b.Name(), args, kwargs,
@@ -67,11 +81,13 @@ func (m *module) install(thread *starlark.Thread, b *starlark.Builtin, args star
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", b.Name(), err)
 	}
-	if len(names) == 0 {
-		return starlark.None, nil
-	}
 	for _, name := range names {
-		addInstallAction(thread, m.rt, name, cwd, ldflags, trimpath, "", false)
+		m.addInstallAction(thread, installSpec{
+			pkg:      name,
+			cwd:      cwd,
+			ldflags:  ldflags,
+			trimpath: trimpath,
+		})
 	}
 	return starlark.None, nil
 }
@@ -80,9 +96,9 @@ func (m *module) installLocal(thread *starlark.Thread, b *starlark.Builtin, args
 	var (
 		pkg            string
 		cwd            string
-		fallbackLatest bool   = true
-		ldflags        string = "-s -w -buildid="
-		trimpath       bool   = true
+		fallbackLatest = true
+		ldflags        = defaultLDFlags
+		trimpath       = true
 	)
 	if err := starlark.UnpackArgs(
 		b.Name(), args, kwargs,
@@ -94,43 +110,57 @@ func (m *module) installLocal(thread *starlark.Thread, b *starlark.Builtin, args
 	); err != nil {
 		return nil, err
 	}
-	addInstallAction(thread, m.rt, pkg, cwd, ldflags, trimpath, cwd, true)
+	m.addInstallAction(thread, installSpec{
+		pkg:          pkg,
+		cwd:          cwd,
+		ldflags:      ldflags,
+		trimpath:     trimpath,
+		conditionDir: cwd,
+		requireDir:   true,
+	})
 	if fallbackLatest {
-		addInstallAction(thread, m.rt, pkg+"@latest", "", ldflags, trimpath, cwd, false)
+		m.addInstallAction(thread, installSpec{
+			pkg:          pkg + "@latest",
+			ldflags:      ldflags,
+			trimpath:     trimpath,
+			conditionDir: cwd,
+		})
 	}
 	return starlark.None, nil
 }
 
-func addInstallAction(thread *starlark.Thread, rt *boot.Runtime, pkg, cwd, ldflags string, trimpath bool, conditionDir string, requireDir bool) {
-	args := []string{"install"}
-	if ldflags != "" {
-		args = append(args, "-ldflags="+ldflags)
+func (m *module) addInstallAction(thread *starlark.Thread, spec installSpec) {
+	argv := []string{"go", "install"}
+	if spec.ldflags != "" {
+		argv = append(argv, "-ldflags="+spec.ldflags)
 	}
-	if trimpath {
-		args = append(args, "-trimpath")
+	if spec.trimpath {
+		argv = append(argv, "-trimpath")
 	}
-	args = append(args, pkg)
+	argv = append(argv, spec.pkg)
 
-	summary := "go " + strings.Join(args, " ")
-	if cwd != "" {
-		summary += " (cwd " + rt.ResolveTarget(cwd) + ")"
+	var dir string
+	summary := strings.Join(argv, " ")
+	if spec.cwd != "" {
+		dir = m.rt.ResolveTarget(spec.cwd)
+		summary += " (cwd " + dir + ")"
 	}
 
 	boot.AddAction(thread, boot.Action{
-		Title:   "go install " + path.Base(packagePath(pkg)),
+		Title:   "go install " + path.Base(packagePath(spec.pkg)),
 		Summary: summary,
 		Apply: func(ctx context.Context, dryRun bool) (boot.Result, error) {
-			if conditionDir != "" {
-				_, err := os.Stat(rt.ResolveTarget(conditionDir))
+			if spec.conditionDir != "" {
+				_, err := os.Stat(m.rt.ResolveTarget(spec.conditionDir))
 				exists := err == nil
 				if err != nil && !errors.Is(err, fs.ErrNotExist) {
 					return "", err
 				}
-				if exists != requireDir {
+				if exists != spec.requireDir {
 					return boot.ResultSkip, nil
 				}
 			}
-			upToDate, err := installUpToDate(ctx, rt, pkg, cwd)
+			upToDate, err := m.installUpToDate(ctx, spec.pkg, dir)
 			if err != nil {
 				return "", err
 			}
@@ -140,11 +170,7 @@ func addInstallAction(thread *starlark.Thread, rt *boot.Runtime, pkg, cwd, ldfla
 			if dryRun {
 				return boot.ResultChange, nil
 			}
-			cmd := exec.CommandContext(ctx, "go", args...)
-			if cwd != "" {
-				cmd.Dir = rt.ResolveTarget(cwd)
-			}
-			if err := boot.RunCmd(cmd); err != nil {
+			if err := boot.RunCommand(ctx, dir, argv...); err != nil {
 				return "", err
 			}
 			return boot.ResultChange, nil
@@ -152,30 +178,24 @@ func addInstallAction(thread *starlark.Thread, rt *boot.Runtime, pkg, cwd, ldfla
 	})
 }
 
-func installUpToDate(ctx context.Context, rt *boot.Runtime, pkg, cwd string) (bool, error) {
+func (m *module) installUpToDate(ctx context.Context, pkg, dir string) (bool, error) {
 	bin, err := binaryPath(ctx, pkg)
 	if err != nil {
 		return false, err
 	}
-	info, err := buildInfo(ctx, bin)
-	if errors.Is(err, fs.ErrNotExist) {
+	info, err := buildinfo.ReadFile(bin)
+	if err != nil || info.Path != packagePath(pkg) {
 		return false, nil
 	}
-	if err != nil {
-		return false, err
+	if dir != "" {
+		return localUpToDate(ctx, dir, info), nil
 	}
-	if info.Path != packagePath(pkg) {
-		return false, nil
-	}
-	if cwd != "" {
-		return localUpToDate(ctx, rt.ResolveTarget(cwd), info)
-	}
-	return proxyUpToDate(ctx, pkg, info)
+	return proxyUpToDate(ctx, cmp.Or(m.proxyURL, defaultProxyURL), pkg, info)
 }
 
 func binaryPath(ctx context.Context, pkg string) (string, error) {
 	name := path.Base(packagePath(pkg))
-	out, err := exec.CommandContext(ctx, "go", "env", "GOBIN", "GOPATH", "GOEXE").Output()
+	out, err := boot.CommandOutput(ctx, "", "go", "env", "GOBIN", "GOPATH", "GOEXE")
 	if err != nil {
 		return "", err
 	}
@@ -188,82 +208,64 @@ func binaryPath(ctx context.Context, pkg string) (string, error) {
 	}
 	gopath, _, _ := strings.Cut(lines[1], string(os.PathListSeparator))
 	if gopath == "" {
-		return "", fmt.Errorf("go env GOPATH is empty")
+		return "", errors.New("go env GOPATH is empty")
 	}
 	return filepath.Join(gopath, "bin", name+lines[2]), nil
 }
 
 func packagePath(pkg string) string {
-	path, _, _ := strings.Cut(pkg, "@")
-	return path
+	p, _, _ := strings.Cut(pkg, "@")
+	return p
 }
 
-type goBuildInfo struct {
-	Path     string
-	Module   string
-	Version  string
-	Settings map[string]string
-}
-
-func buildInfo(_ context.Context, bin string) (goBuildInfo, error) {
-	info, err := buildinfo.ReadFile(bin)
-	if err != nil {
-		if _, statErr := os.Stat(bin); os.IsNotExist(statErr) {
-			return goBuildInfo{}, statErr
+func buildSetting(info *buildinfo.BuildInfo, key string) string {
+	for _, s := range info.Settings {
+		if s.Key == key {
+			return s.Value
 		}
-		return goBuildInfo{}, nil
 	}
-	got := goBuildInfo{
-		Path:     info.Path,
-		Module:   info.Main.Path,
-		Version:  info.Main.Version,
-		Settings: make(map[string]string),
-	}
-	for _, setting := range info.Settings {
-		got.Settings[setting.Key] = setting.Value
-	}
-	return got, nil
+	return ""
 }
 
-func localUpToDate(ctx context.Context, cwd string, info goBuildInfo) (bool, error) {
-	head, err := output(ctx, cwd, "git", "rev-parse", "HEAD")
+func localUpToDate(ctx context.Context, cwd string, info *buildinfo.BuildInfo) bool {
+	head, err := commandText(ctx, cwd, "git", "rev-parse", "HEAD")
 	if err != nil {
-		return false, nil
+		return false
 	}
-	dirty, err := output(ctx, cwd, "git", "status", "--porcelain")
+	dirty, err := commandText(ctx, cwd, "git", "status", "--porcelain")
 	if err != nil {
-		return false, nil
+		return false
 	}
-	return info.Settings["vcs.revision"] == head && info.Settings["vcs.modified"] == "false" && dirty == "", nil
+	return buildSetting(info, "vcs.revision") == head && buildSetting(info, "vcs.modified") == "false" && dirty == ""
 }
 
-func proxyUpToDate(ctx context.Context, pkg string, info goBuildInfo) (bool, error) {
-	if info.Module == "" || info.Version == "" {
+func proxyUpToDate(ctx context.Context, proxyURL, pkg string, info *buildinfo.BuildInfo) (bool, error) {
+	if info.Main.Path == "" || info.Main.Version == "" {
 		return false, nil
 	}
-	_, version, hasVersion := strings.Cut(pkg, "@")
-	if hasVersion && version != "latest" {
-		return info.Version == version, nil
+	_, ver, hasVersion := strings.Cut(pkg, "@")
+	if hasVersion && ver != "latest" {
+		return info.Main.Version == ver, nil
 	}
-	latestInfo, err := latestModule(ctx, info.Module)
+	latestInfo, err := latestModule(ctx, proxyURL, info.Main.Path)
 	if err != nil {
 		return false, err
 	}
-	return info.Version == latestInfo.Version, nil
+	return info.Main.Version == latestInfo.Version, nil
 }
 
 type moduleInfo struct {
 	Version string
 }
 
-func latestModule(ctx context.Context, module string) (moduleInfo, error) {
-	escaped, err := modulepkg.EscapePath(module)
+func latestModule(ctx context.Context, proxyURL, modPath string) (moduleInfo, error) {
+	escaped, err := modulepkg.EscapePath(modPath)
 	if err != nil {
 		return moduleInfo{}, err
 	}
 	info, err := request.Make[moduleInfo](ctx, request.Params{
 		Method: http.MethodGet,
-		URL:    strings.TrimRight(goProxyURL, "/") + "/" + escaped + "/@latest",
+		URL:    strings.TrimRight(proxyURL, "/") + "/" + escaped + "/@latest",
 		Headers: map[string]string{
 			"User-Agent": version.UserAgent(),
 		},
@@ -272,13 +274,13 @@ func latestModule(ctx context.Context, module string) (moduleInfo, error) {
 		return moduleInfo{}, err
 	}
 	if info.Version == "" {
-		return moduleInfo{}, fmt.Errorf("proxy returned no latest version for %s", module)
+		return moduleInfo{}, fmt.Errorf("proxy returned no latest version for %s", modPath)
 	}
 	return info, nil
 }
 
-func output(ctx context.Context, dir string, name string, args ...string) (string, error) {
-	out, err := boot.CommandOutput(ctx, dir, append([]string{name}, args...)...)
+func commandText(ctx context.Context, dir string, argv ...string) (string, error) {
+	out, err := boot.CommandOutput(ctx, dir, argv...)
 	if err != nil {
 		return "", err
 	}

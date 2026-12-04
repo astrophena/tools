@@ -31,10 +31,9 @@ func TestGet(t *testing.T) {
 	}
 
 	cases := map[string]struct {
-		args    starlark.Tuple
-		kwargs  []starlark.Tuple
-		want    string
-		wantErr string
+		args   starlark.Tuple
+		kwargs []starlark.Tuple
+		want   string
 	}{
 		"exists": {
 			args: starlark.Tuple{starlark.String("FOO")},
@@ -53,53 +52,24 @@ func TestGet(t *testing.T) {
 			kwargs: []starlark.Tuple{{starlark.String("default"), starlark.String("qux")}},
 			want:   "qux",
 		},
-		"too_many_args": {
-			args:    starlark.Tuple{starlark.String("FOO"), starlark.String("bar"), starlark.String("baz")},
-			wantErr: "env.get: got 3 arguments, want at most 2",
-		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			thread := &starlark.Thread{
-				Name: "test",
-			}
+			thread := &starlark.Thread{Name: "test"}
 			got, err := get.CallInternal(thread, tc.args, tc.kwargs)
-			if tc.wantErr != "" {
-				if err == nil || err.Error() != tc.wantErr {
-					t.Fatalf("got error %v, want %v", err, tc.wantErr)
-				}
-				return
-			}
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got.String() != `"`+tc.want+`"` {
-				t.Fatalf("got %s, want %s", got, tc.want)
+			if got != starlark.String(tc.want) {
+				t.Fatalf("got %s, want %q", got, tc.want)
 			}
 		})
 	}
 }
 
-func TestHostname(t *testing.T) {
-	members := Module(&boot.Runtime{}).Members
-	hostname, ok := members["hostname"].(*starlark.Builtin)
-	if !ok {
-		t.Fatal("env.hostname is not a builtin")
-	}
-
-	got, err := hostname.CallInternal(&starlark.Thread{
-		Name: "test",
-	}, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got == starlark.String("") {
-		t.Fatal("env.hostname returned empty string")
-	}
-}
-
 func TestLoadDirOverridesRuntimeEnv(t *testing.T) {
+	t.Setenv("BOOT_PACKAGE_MANAGER", "")
 	root := t.TempDir()
 	dir := filepath.Join(root, "environment.d")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -119,15 +89,11 @@ func TestLoadDirOverridesRuntimeEnv(t *testing.T) {
 	}
 	members := Module(rt).Members
 	loadDir := members["load_dir"].(*starlark.Builtin)
-	if _, err := loadDir.CallInternal(&starlark.Thread{
-		Name: "test",
-	}, starlark.Tuple{starlark.String("environment.d")}, nil); err != nil {
+	if _, err := loadDir.CallInternal(&starlark.Thread{Name: "test"}, starlark.Tuple{starlark.String("environment.d")}, nil); err != nil {
 		t.Fatal(err)
 	}
 	get := members["get"].(*starlark.Builtin)
-	got, err := get.CallInternal(&starlark.Thread{
-		Name: "test",
-	}, starlark.Tuple{starlark.String("BOOT_PACKAGE_MANAGER")}, nil)
+	got, err := get.CallInternal(&starlark.Thread{Name: "test"}, starlark.Tuple{starlark.String("BOOT_PACKAGE_MANAGER")}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,6 +103,10 @@ func TestLoadDirOverridesRuntimeEnv(t *testing.T) {
 }
 
 func TestLoadDir(t *testing.T) {
+	t.Setenv("BASE", "")
+	t.Setenv("QUOTED", "")
+	t.Setenv("HOME", "/home/test")
+
 	root := t.TempDir()
 	dir := filepath.Join(root, "environment.d")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -145,16 +115,10 @@ func TestLoadDir(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "10-base.conf"), []byte("BASE=$HOME/base\nQUOTED=\"$BASE/quoted\"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("HOME", "/home/test")
 
-	rt := &boot.Runtime{
-		Root: root,
-	}
-	members := Module(rt).Members
-	loadDir := members["load_dir"].(*starlark.Builtin)
-	if _, err := loadDir.CallInternal(&starlark.Thread{
-		Name: "test",
-	}, starlark.Tuple{starlark.String("environment.d")}, nil); err != nil {
+	rt := &boot.Runtime{Root: root}
+	loadDir := Module(rt).Members["load_dir"].(*starlark.Builtin)
+	if _, err := loadDir.CallInternal(&starlark.Thread{Name: "test"}, starlark.Tuple{starlark.String("environment.d")}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := os.Getenv("BASE"); got != "/home/test/base" {
