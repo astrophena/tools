@@ -11,7 +11,8 @@ import {
   PointElement,
   Tooltip,
 } from "chart.js";
-import htmx, { HtmxExtension } from "htmx.org";
+
+import { defineElementExtension, hx } from "./htmx.ts";
 
 Chart.register(
   BarController,
@@ -25,15 +26,6 @@ Chart.register(
   Tooltip,
 );
 
-const hx = htmx as unknown as {
-  ajax: (
-    verb: "GET",
-    path: string,
-    context: Record<string, unknown>,
-  ) => Promise<void>;
-  defineExtension: (name: string, extension: Partial<HtmxExtension>) => void;
-};
-
 type ChartSpec = {
   config: ChartConfiguration;
   preset?: string;
@@ -44,7 +36,13 @@ type ChartSpec = {
 const fallback = "This chart can't be rendered.";
 const charts = new WeakMap<HTMLElement, Chart>();
 const observers = new WeakMap<HTMLElement, ResizeObserver>();
-let registered = false;
+const chartTimeFormat = new Intl.DateTimeFormat(undefined, {
+  day: "2-digit",
+  month: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
 
 function fail(container: HTMLElement, error?: unknown): void {
   if (error) console.error("Chart rendering failed", error);
@@ -65,16 +63,9 @@ function render(container: HTMLElement): void {
     if (spec.times?.length) {
       spec.config.data.labels = spec.times.map((value) => {
         const date = new Date(value);
-        return Number.isNaN(date.getTime()) ? value : new Intl.DateTimeFormat(
-          undefined,
-          {
-            day: "2-digit",
-            month: "2-digit",
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: false,
-          },
-        ).format(date);
+        return Number.isNaN(date.getTime())
+          ? value
+          : chartTimeFormat.format(date);
       });
     }
     const options = spec.config.options ??= {};
@@ -89,23 +80,19 @@ function render(container: HTMLElement): void {
       ticks: { color: "#9db1be", maxRotation: 0 },
       grid: { color: "rgba(157, 177, 190, 0.08)" },
     };
-    options.scales.y ??= {
+    const y = options.scales.y ??= {
       beginAtZero: true,
       ticks: { color: "#9db1be" },
       grid: { color: "rgba(157, 177, 190, 0.14)" },
     };
     if (spec.preset === "seconds") {
-      options.scales ??= {};
-      const y = options.scales.y ??= {};
       y.ticks ??= {};
       y.ticks.callback = (value) => formatSeconds(Number(value));
     }
     if (spec.select_urls?.length) {
+      const urls = spec.select_urls;
       options.onClick = (_event, elements) => {
-        const index = elements[0]?.index;
-        const path = index === undefined
-          ? undefined
-          : spec.select_urls?.[index];
+        const path = elements[0] ? urls[elements[0].index] : undefined;
         if (path) {
           void hx.ajax("GET", path, {
             target: "#stats-content",
@@ -129,9 +116,7 @@ function initialize(container: HTMLElement): void {
     render(container);
     return;
   }
-  // Charts inside a closed details element have no usable size. Defer their
-  // construction until the container becomes visible instead of rendering a
-  // permanently zero-sized canvas.
+  // Defer charts inside a closed <details> until the container has a non-zero width.
   if (!("ResizeObserver" in globalThis)) {
     fail(container, new Error("ResizeObserver is unavailable"));
     return;
@@ -148,44 +133,19 @@ function initialize(container: HTMLElement): void {
   observer.observe(container);
 }
 
-function process(root: HTMLElement): void {
-  if (root.matches("[data-chart-spec]")) initialize(root);
-  root.querySelectorAll<HTMLElement>("[data-chart-spec]").forEach(initialize);
+function destroy(container: HTMLElement): void {
+  charts.get(container)?.destroy();
+  observers.get(container)?.disconnect();
+  charts.delete(container);
+  observers.delete(container);
 }
 
-function cleanup(root: HTMLElement): void {
-  const containers = root.matches("[data-chart-spec]")
-    ? [root]
-    : Array.from(root.querySelectorAll<HTMLElement>("[data-chart-spec]"));
-  for (const container of containers) {
-    charts.get(container)?.destroy();
-    observers.get(container)?.disconnect();
-    charts.delete(container);
-    observers.delete(container);
-  }
-}
-
-export function registerCharts(root: ParentNode = document): void {
-  if (!registered) {
-    // Register once for future HTMX swaps; the explicit processing below also
-    // covers the initial document and a fragment that triggered lazy import.
-    registered = true;
-    hx.defineExtension("chart", {
-      onEvent(name, event) {
-        const element = (event as CustomEvent).detail?.elt as
-          | HTMLElement
-          | undefined;
-        if (name === "htmx:afterProcessNode" && element) process(element);
-        if (name === "htmx:beforeCleanupElement" && element) cleanup(element);
-        return true;
-      },
-    });
-  }
-  if (root instanceof HTMLElement) process(root);
-  else {root.querySelectorAll<HTMLElement>("[data-chart-spec]").forEach(
-      initialize,
-    );}
-}
+export const registerCharts = defineElementExtension<HTMLElement>(
+  "chart",
+  "[data-chart-spec]",
+  initialize,
+  destroy,
+);
 
 function formatSeconds(seconds: number): string {
   if (seconds < 1) return `${Math.round(seconds * 1000)} ms`;

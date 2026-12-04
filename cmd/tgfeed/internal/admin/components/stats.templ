@@ -119,15 +119,13 @@ templ RunExplorer(p StatsProps) {
 		}
 		if len(p.Runs) > 0 {
 			<div class="chart-stack">
-				@ChartCard("Fetch latency trend", "Fetch p50, p90, and p99 across recent runs. Select a point to inspect that run.", "chart-canvas chart-canvas-lg", latencyTrendChart(p))
+				@ChartCard("Fetch latency trend", "Fetch p50, p90, and p99 across recent runs. Select a point to inspect that run.", "chart-canvas chart-canvas-lg", latencyTrendChart(p), false)
 				<div class="runs-table-wrap">
 					<table class="runs-table">
 						<thead><tr><th>Run</th><th>Duration</th><th>Healthy feeds</th><th>Sent</th></tr></thead>
 						<tbody>
-							for i, run := range p.Runs {
-								if i < 12 {
-									<tr class={ templ.KV("selected", i == selectedIndex(p) && p.SelectedAt != 0) } hx-get={ statsURL(run.StartedAtUnix, p.AutoRefresh, p.DetailsOpen) } hx-target={ "#" + FragmentStatsContent } hx-swap="outerHTML" hx-push-url="true"><td><a href={ statsURL(run.StartedAtUnix, p.AutoRefresh, p.DetailsOpen) }><time datetime={ run.StartTime.Format(time.RFC3339) } data-local-time>{ formatDateTime(run.StartTime) }</time></a></td><td>{ formatDuration(run.Duration) }</td><td>{ fmt.Sprintf("%d/%d", healthyFeeds(run), run.TotalFeeds) }</td><td>{ strconv.Itoa(run.MessagesSent) }</td></tr>
-								}
+							for i, run := range p.Runs[:min(len(p.Runs), 12)] {
+								<tr class={ templ.KV("selected", i == selectedIndex(p) && p.SelectedAt != 0) } hx-get={ statsURL(run.StartedAtUnix, p.AutoRefresh, p.DetailsOpen) } hx-target={ "#" + FragmentStatsContent } hx-swap="outerHTML" hx-push-url="true"><td><a href={ statsURL(run.StartedAtUnix, p.AutoRefresh, p.DetailsOpen) }><time datetime={ run.StartTime.Format(time.RFC3339) } data-local-time>{ formatDateTime(run.StartTime) }</time></a></td><td>{ formatDuration(run.Duration) }</td><td>{ fmt.Sprintf("%d/%d", healthyFeeds(run), run.TotalFeeds) }</td><td>{ strconv.Itoa(run.MessagesSent) }</td></tr>
 							}
 						</tbody>
 					</table>
@@ -140,19 +138,19 @@ templ RunExplorer(p StatsProps) {
 							@RetryPressure(p.Active)
 							<div class="chart-matrix">
 								if charts.RequestPhases != "" {
-									@ChartCard("HTTP request phases", "P90 latency for non-overlapping request phases in the active run.", "chart-canvas", charts.RequestPhases)
+									@ChartCard("HTTP request phases", "P90 latency for non-overlapping request phases in the active run.", "chart-canvas", charts.RequestPhases, false)
 								}
 								if charts.Items != "" {
-									@ChartCard("Item disposition", "How feed items were handled during the active run.", "chart-canvas chart-canvas-compact", charts.Items)
+									@ChartCard("Item disposition", "How feed items were handled during the active run.", "chart-canvas chart-canvas-compact", charts.Items, false)
 								}
 								if charts.Delivery != "" {
-									@ChartCard("Delivery breakdown", "Successful sends, Telegram failures, and message formatting failures.", "chart-canvas chart-canvas-compact", charts.Delivery)
+									@ChartCard("Delivery breakdown", "Successful sends, Telegram failures, and message formatting failures.", "chart-canvas chart-canvas-compact", charts.Delivery, false)
 								}
 								if charts.SendLatency != "" {
-									@ChartCard("Telegram delivery latency", "Send latency percentiles for the active run.", "chart-canvas chart-canvas-compact", charts.SendLatency)
+									@ChartCard("Telegram delivery latency", "Send latency percentiles for the active run.", "chart-canvas chart-canvas-compact", charts.SendLatency, false)
 								}
 								if charts.HTTPStatus != "" {
-									@WideChartCard("HTTP status classes", "Shown because the active run contains 4xx or 5xx responses.", "chart-canvas chart-canvas-compact", charts.HTTPStatus)
+									@ChartCard("HTTP status classes", "Shown because the active run contains 4xx or 5xx responses.", "chart-canvas chart-canvas-compact", charts.HTTPStatus, true)
 								}
 							</div>
 						</div>
@@ -174,13 +172,8 @@ templ RetryPressure(run *stats.Run) {
 }
 
 // ChartCard renders a titled container enhanced by Chart.js.
-templ ChartCard(title, note, class, spec string) {
-	<article class="chart-card"><h3>{ title }</h3><p class="chart-note">{ note }</p><div class={ class } data-chart-spec={ spec }><p class="chart-empty-hint">This chart can't be rendered.</p></div></article>
-}
-
-// WideChartCard renders a chart spanning the complete detail grid.
-templ WideChartCard(title, note, class, spec string) {
-	<article class="chart-card chart-card-wide"><h3>{ title }</h3><p class="chart-note">{ note }</p><div class={ class } data-chart-spec={ spec }><p class="chart-empty-hint">This chart can't be rendered.</p></div></article>
+templ ChartCard(title, note, class, spec string, wide bool) {
+	<article class={ "chart-card", templ.KV("chart-card-wide", wide) }><h3>{ title }</h3><p class="chart-note">{ note }</p><div class={ class } data-chart-spec={ spec }><p class="chart-empty-hint">This chart can't be rendered.</p></div></article>
 }
 
 // FeedInsights renders top feed contributors for the active run.

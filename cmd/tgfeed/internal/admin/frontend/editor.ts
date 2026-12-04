@@ -33,14 +33,27 @@ import {
   WidgetType,
 } from "@codemirror/view";
 import { oneDark } from "@codemirror/theme-one-dark";
-import htmx, { HtmxExtension } from "htmx.org";
 
-const hx = htmx as unknown as {
-  defineExtension: (name: string, extension: Partial<HtmxExtension>) => void;
-};
+import { defineElementExtension } from "./htmx.ts";
 
 const editors = new WeakMap<HTMLTextAreaElement, EditorView>();
-let registered = false;
+
+const completionOptions = [
+  "feed",
+  "url=",
+  "title=",
+  "message_thread_id=",
+  "block_rule=",
+  "keep_rule=",
+  "digest=",
+  "format=",
+  "always_send_new_items=",
+  "True",
+  "False",
+].map((label) => ({
+  label,
+  type: label === "feed" ? "function" : "keyword",
+}));
 
 class ErrorWidget extends WidgetType {
   constructor(readonly message: string) {
@@ -93,9 +106,7 @@ const inlineErrorField = StateField.define<DecorationSet>({
         builder.add(
           line.from,
           line.to,
-          Decoration.mark({
-            class: "cm-error-line",
-          }),
+          Decoration.mark({ class: "cm-error-line" }),
         );
       }
       decorations = builder.finish();
@@ -108,25 +119,7 @@ const inlineErrorField = StateField.define<DecorationSet>({
 function completions(context: CompletionContext) {
   const word = context.matchBefore(/\w*/);
   if (!word || (word.from === word.to && !context.explicit)) return null;
-  return {
-    from: word.from,
-    options: [
-      "feed",
-      "url=",
-      "title=",
-      "message_thread_id=",
-      "block_rule=",
-      "keep_rule=",
-      "digest=",
-      "format=",
-      "always_send_new_items=",
-      "True",
-      "False",
-    ].map((label) => ({
-      label,
-      type: label === "feed" ? "function" : "keyword",
-    })),
-  };
+  return { from: word.from, options: completionOptions };
 }
 
 function updateDirtyState(
@@ -173,8 +166,7 @@ function initialize(textarea: HTMLTextAreaElement): void {
     null;
   const save = panel?.querySelector<HTMLButtonElement>("[data-editor-save]") ??
     null;
-  // The textarea remains the form control and source of truth. CodeMirror is
-  // only a visual enhancement, so native submission still works without it.
+  // Keep the textarea as the form control; CodeMirror mirrors changes into it.
   const baseline = textarea.dataset.baseline ?? textarea.value;
   updateDirtyState(textarea, panel, status, save, baseline);
   const parent = document.createElement("div");
@@ -208,10 +200,7 @@ function initialize(textarea: HTMLTextAreaElement): void {
           ...historyKeymap,
           ...completionKeymap,
         ]),
-        EditorView.editorAttributes.of({
-          class: "editor",
-          style: "min-height:320px;max-height:65vh",
-        }),
+        EditorView.editorAttributes.of({ class: "editor" }),
         EditorView.updateListener.of((update) => {
           if (!update.docChanged) return;
           textarea.value = update.state.doc.toString();
@@ -224,44 +213,14 @@ function initialize(textarea: HTMLTextAreaElement): void {
   showInlineError(view, textarea.dataset.error);
 }
 
-function process(root: HTMLElement): void {
-  if (
-    root instanceof HTMLTextAreaElement && root.matches("[data-code-editor]")
-  ) initialize(root);
-  root.querySelectorAll<HTMLTextAreaElement>("textarea[data-code-editor]")
-    .forEach(initialize);
+function destroy(textarea: HTMLTextAreaElement): void {
+  editors.get(textarea)?.destroy();
+  editors.delete(textarea);
 }
 
-function cleanup(root: HTMLElement): void {
-  const textareas = root instanceof HTMLTextAreaElement &&
-      root.matches("[data-code-editor]")
-    ? [root]
-    : Array.from(
-      root.querySelectorAll<HTMLTextAreaElement>("textarea[data-code-editor]"),
-    );
-  for (const textarea of textareas) {
-    editors.get(textarea)?.destroy();
-    editors.delete(textarea);
-  }
-}
-
-export function registerEditors(root: ParentNode = document): void {
-  if (!registered) {
-    // Register once for cleanup and future swaps, then process the subtree that
-    // caused this lazily loaded module to be imported.
-    registered = true;
-    hx.defineExtension("code-editor", {
-      onEvent(name, event) {
-        const element = (event as CustomEvent).detail?.elt as
-          | HTMLElement
-          | undefined;
-        if (name === "htmx:afterProcessNode" && element) process(element);
-        if (name === "htmx:beforeCleanupElement" && element) cleanup(element);
-        return true;
-      },
-    });
-  }
-  if (root instanceof HTMLElement) process(root);
-  else {root.querySelectorAll<HTMLTextAreaElement>("textarea[data-code-editor]")
-      .forEach(initialize);}
-}
+export const registerEditors = defineElementExtension<HTMLTextAreaElement>(
+  "code-editor",
+  "textarea[data-code-editor]",
+  initialize,
+  destroy,
+);
