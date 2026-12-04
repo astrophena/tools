@@ -24,7 +24,6 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
-	"sync"
 	"unicode"
 
 	"go.astrophena.name/base/cli"
@@ -39,124 +38,101 @@ import (
 //go:embed static
 var staticFS embed.FS
 
-func main() { cli.Main(new(engine)) }
+func main() { cli.Main(new(app)) }
 
-type engine struct {
-	init sync.Once
-	md   *markdown.Parser
-	srv  *web.Server
-
-	// configuration
+type app struct {
 	addr string
-	fs   fs.FS
-	root *os.Root
-
-	initErr error
-
-	// used in tests
-	noServerStart bool
 }
 
-func (e *engine) Flags(fs *flag.FlagSet) {
-	fs.StringVar(&e.addr, "addr", "localhost:3000", "Listen on `host:port`.")
+func (a *app) Flags(fs *flag.FlagSet) {
+	fs.StringVar(&a.addr, "addr", "localhost:3000", "Listen on `host:port`.")
 }
 
-func (e *engine) Run(ctx context.Context) error {
+func (a *app) Run(ctx context.Context) error {
+	srv, dir, closeRoot, err := a.setup(ctx)
+	if err != nil {
+		return err
+	}
+	defer closeRoot()
+
+	logger.Info(ctx, "serving from", slog.String("dir", dir))
+	return srv.ListenAndServe(ctx)
+}
+
+func (a *app) setup(ctx context.Context) (*web.Server, string, func() error, error) {
 	env := cli.GetEnv(ctx)
 
-	var dir string
+	dir := "."
 	if len(env.Args) == 1 {
 		dir = env.Args[0]
 	}
-	if realdir, err := filepath.Abs(dir); err == nil {
-		dir = realdir
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
 	}
 
-	var rules []landlock.Rule
-
-	if e.fs == nil && dir != "" {
-		root, err := os.OpenRoot(dir)
-		if err != nil {
-			return err
-		}
-		e.root = root
-		e.fs = root.FS()
-		rules = append(rules, landlock.RODirs(dir))
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, "", nil, err
 	}
 
 	// Resolve before sandboxing so the system resolver can use its files and
 	// services. The server only needs a numeric address after this point.
-	addr, err := net.ResolveTCPAddr("tcp", e.addr)
+	addr, err := net.ResolveTCPAddr("tcp", a.addr)
 	if err != nil {
-		return err
-	}
-	e.addr = addr.String()
-
-	rules = append(rules, landlock.BindTCP(uint16(addr.Port)))
-	restrict.DoUnlessTesting(ctx, rules...)
-
-	e.init.Do(e.doInit)
-	if e.initErr != nil {
-		return e.initErr
+		root.Close()
+		return nil, "", nil, err
 	}
 
-	if dir != "" {
-		logger.Info(ctx, "serving from", slog.String("dir", dir))
-	}
+	restrict.DoUnlessTesting(ctx,
+		landlock.RODirs(dir),
+		landlock.BindTCP(uint16(addr.Port)),
+	)
 
-	if e.noServerStart {
-		return nil
-	}
-
-	return e.srv.ListenAndServe(ctx)
+	s := newServer(addr.String(), root.FS())
+	return s.srv, dir, root.Close, nil
 }
 
-func (e *engine) doInit() {
-	if e.fs == nil {
-		root, err := os.OpenRoot(".")
-		if err != nil {
-			e.initErr = err
-			return
-		}
-		e.root = root
-		e.fs = root.FS()
-	}
-	e.md = &markdown.Parser{
-		HeadingID:          true,
-		Strikethrough:      true,
-		TaskList:           true,
-		AutoLinkText:       true,
-		AutoLinkAssumeHTTP: true,
-		Table:              true,
-		SmartDot:           true,
-		SmartDash:          true,
-		SmartQuote:         true,
+type server struct {
+	md   *markdown.Parser
+	srv  *web.Server
+	fsys fs.FS
+}
+
+func newServer(addr string, fsys fs.FS) *server {
+	s := &server{
+		md: &markdown.Parser{
+			HeadingID:          true,
+			Strikethrough:      true,
+			TaskList:           true,
+			AutoLinkText:       true,
+			AutoLinkAssumeHTTP: true,
+			Table:              true,
+			SmartDot:           true,
+			SmartDash:          true,
+			SmartQuote:         true,
+		},
+		fsys: fsys,
 	}
 
 	mux := http.NewServeMux()
-	mux.Handle("/", e)
+	mux.Handle("/", s)
 
-	e.srv = &web.Server{
-		Addr:     e.addr,
+	s.srv = &web.Server{
+		Addr:     addr,
 		Mux:      mux,
 		StaticFS: staticFS,
 	}
+	return s
 }
 
-func (e *engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	e.init.Do(e.doInit)
-	if e.initErr != nil {
-		web.RespondError(w, r, e.initErr)
-		return
-	}
-
+func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Path
 	if p == "/" {
-		p = e.findIndexFile()
+		p = s.findIndexFile()
 	}
 	p = strings.TrimPrefix(path.Clean(p), "/")
 
-	fi, err := fs.Stat(e.fs, p)
+	fi, err := fs.Stat(s.fsys, p)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			web.RespondError(w, r, web.ErrNotFound)
@@ -170,7 +146,7 @@ func (e *engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	b, err := fs.ReadFile(e.fs, p)
+	b, err := fs.ReadFile(s.fsys, p)
 	if err != nil {
 		web.RespondError(w, r, fmt.Errorf("reading file: %w", err))
 		return
@@ -181,7 +157,7 @@ func (e *engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	doc := e.md.Parse(string(b))
+	doc := s.md.Parse(string(b))
 	walk(doc.Blocks, transformImageBlock)
 	sections := tableOfContents(doc.Blocks)
 	intro, content := splitDocument(doc)
@@ -190,8 +166,8 @@ func (e *engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		intro:    intro,
 		content:  content,
 		sections: sections,
-		css:      e.srv.StaticHashName("static/css/app.css"),
-		js:       e.srv.StaticHashName("static/js/app.js"),
+		css:      s.srv.StaticHashName("static/css/app.css"),
+		js:       s.srv.StaticHashName("static/js/app.js"),
 	}
 
 	var buf bytes.Buffer
@@ -245,7 +221,7 @@ func tableOfContents(blocks []markdown.Block) []section {
 
 	sections := make([]section, 0, len(headings))
 	for i, h := range headings {
-		text := getInnerText(h.Text.Inline)
+		text := innerText(h.Text.Inline)
 		if h.ID == "" {
 			id := headingID(text)
 			if id == "" {
@@ -280,20 +256,14 @@ func headingID(text string) string {
 	}), "-")
 }
 
-func (e *engine) findIndexFile() string {
-	candidates := []string{
-		"index.md",
-		"README.md",
-	}
-
-	for _, candidate := range candidates {
-		if _, err := fs.Stat(e.fs, candidate); err == nil {
+func (s *server) findIndexFile() string {
+	for _, candidate := range []string{"index.md", "README.md"} {
+		if _, err := fs.Stat(s.fsys, candidate); err == nil {
 			return candidate
 		}
 	}
-
-	// Fall back to the old behavior.
-	return candidates[0]
+	// Fall back to index.md so ServeHTTP returns 404.
+	return "index.md"
 }
 
 func parseTitle(b []byte) string {
@@ -306,37 +276,38 @@ func parseTitle(b []byte) string {
 	return ""
 }
 
-func getInnerText(inlines []markdown.Inline) string {
-	var buf bytes.Buffer
+func innerText(inlines []markdown.Inline) string {
+	var b strings.Builder
+	writeInnerText(&b, inlines)
+	return b.String()
+}
+
+func writeInnerText(b *strings.Builder, inlines []markdown.Inline) {
 	for _, i := range inlines {
 		switch v := i.(type) {
 		case *markdown.Plain:
-			buf.WriteString(v.Text)
+			b.WriteString(v.Text)
 		case *markdown.Emph:
-			buf.WriteString(getInnerText(v.Inner))
+			writeInnerText(b, v.Inner)
 		case *markdown.Strong:
-			buf.WriteString(getInnerText(v.Inner))
+			writeInnerText(b, v.Inner)
 		case *markdown.Code:
-			buf.WriteString(v.Text)
+			b.WriteString(v.Text)
 		case *markdown.Link:
-			buf.WriteString(getInnerText(v.Inner))
+			writeInnerText(b, v.Inner)
 		case *markdown.Del:
-			buf.WriteString(getInnerText(v.Inner))
+			writeInnerText(b, v.Inner)
 		case *markdown.Escaped:
-			buf.WriteString(v.Plain.Text)
+			b.WriteString(v.Plain.Text)
 		case *markdown.SoftBreak, *markdown.HardBreak:
-			buf.WriteString(" ")
+			b.WriteByte(' ')
 		}
 	}
-	return buf.String()
 }
 
 func transformImageBlock(b markdown.Block) markdown.Block {
 	p, ok := b.(*markdown.Paragraph)
-	if !ok {
-		return b
-	}
-	if len(p.Text.Inline) != 1 {
+	if !ok || len(p.Text.Inline) != 1 {
 		return b
 	}
 	img, ok := p.Text.Inline[0].(*markdown.Image)
@@ -344,8 +315,7 @@ func transformImageBlock(b markdown.Block) markdown.Block {
 		return b
 	}
 
-	alt := getInnerText(img.Inner)
-
+	alt := innerText(img.Inner)
 	return &markdown.HTMLBlock{
 		Text: []string{
 			"<figure>",

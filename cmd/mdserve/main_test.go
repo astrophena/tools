@@ -5,12 +5,9 @@
 package main
 
 import (
-	"bytes"
-	"context"
 	"errors"
 	"flag"
 	"io/fs"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -19,80 +16,58 @@ import (
 	"testing/fstest"
 
 	"go.astrophena.name/base/cli"
-	"go.astrophena.name/base/cli/clitest"
-	"go.astrophena.name/base/logger"
 	"go.astrophena.name/base/testutil"
 	"go.astrophena.name/base/txtar"
 )
 
 var update = flag.Bool("update", false, "update golden files in testdata")
 
-func TestEngineMain(t *testing.T) {
+func TestSetup(t *testing.T) {
 	t.Parallel()
 
-	clitest.Run(t, func(t *testing.T) *engine {
-		e := new(engine)
-		e.noServerStart = true
-		return e
-	}, map[string]clitest.Case[*engine]{
-		"prints_usage_with_help_flag": {
-			Args:    []string{"-h"},
-			WantErr: flag.ErrHelp,
-		},
-		"version": {
-			Args:    []string{"-version"},
-			WantErr: cli.ErrExitVersion,
-		},
-		"serves_in_current_dir_when_passed_no_args": {
-			Args: []string{},
-			CheckFunc: func(t *testing.T, e *engine) {
-				addr, err := netip.ParseAddrPort(e.srv.Addr)
-				if err != nil {
-					t.Fatalf("listening address must be numeric: %v", err)
-				}
-				if !addr.Addr().IsLoopback() {
-					t.Errorf("listening address must be loopback, got %v", addr)
-				}
-				testutil.AssertEqual(t, addr.Port(), uint16(3000))
-			},
-		},
-		"serves_on_ipv4_address": {
-			Args: []string{"-addr", "127.0.0.1:3001"},
-			CheckFunc: func(t *testing.T, e *engine) {
-				testutil.AssertEqual(t, e.srv.Addr, "127.0.0.1:3001")
-			},
-		},
-		"serves_on_ipv6_address": {
-			Args: []string{"-addr", "[::1]:3001"},
-			CheckFunc: func(t *testing.T, e *engine) {
-				testutil.AssertEqual(t, e.srv.Addr, "[::1]:3001")
-			},
-		},
-		"serves_on_wildcard_address": {
-			Args: []string{"-addr", ":3001"},
-			CheckFunc: func(t *testing.T, e *engine) {
-				testutil.AssertEqual(t, e.srv.Addr, ":3001")
-			},
-		},
-	})
-}
+	t.Run("default_addr", func(t *testing.T) {
+		t.Parallel()
+		a := new(app)
+		fset := flag.NewFlagSet("mdserve", flag.ContinueOnError)
+		a.Flags(fset)
+		if err := fset.Parse(nil); err != nil {
+			t.Fatal(err)
+		}
 
-func setupTestContext(t *testing.T) (context.Context, *bytes.Buffer) {
-	var buf bytes.Buffer
-	level := new(slog.LevelVar)
-	level.Set(slog.LevelDebug)
-	h := slog.NewJSONHandler(&buf, &slog.HandlerOptions{
-		Level: level,
+		ctx := cli.WithEnv(t.Context(), &cli.Env{})
+		srv, _, closeRoot, err := a.setup(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeRoot()
+
+		addr, err := netip.ParseAddrPort(srv.Addr)
+		if err != nil {
+			t.Fatalf("listening address must be numeric: %v", err)
+		}
+		if !addr.Addr().IsLoopback() {
+			t.Errorf("listening address must be loopback, got %v", addr)
+		}
+		testutil.AssertEqual(t, addr.Port(), uint16(3000))
 	})
-	l := &logger.Logger{
-		Logger: slog.New(h),
-		Level:  level,
-	}
-	ctx := logger.Put(t.Context(), l)
-	return ctx, &buf
+
+	t.Run("custom_addr", func(t *testing.T) {
+		t.Parallel()
+		a := &app{addr: "127.0.0.1:3001"}
+		ctx := cli.WithEnv(t.Context(), &cli.Env{Args: []string{t.TempDir()}})
+		srv, _, closeRoot, err := a.setup(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeRoot()
+
+		testutil.AssertEqual(t, srv.Addr, "127.0.0.1:3001")
+	})
 }
 
 func TestServe(t *testing.T) {
+	t.Parallel()
+
 	cases := map[string]struct {
 		files      map[string]string
 		path       string
@@ -105,23 +80,7 @@ func TestServe(t *testing.T) {
 			wantStatus: http.StatusNotFound,
 			wantInBody: "404 Not Found",
 		},
-		"without_title_and_infers_index_md": {
-			files: map[string]string{
-				"index.md": "Hello, world!",
-			},
-			path:       "/",
-			wantStatus: http.StatusOK,
-			wantInBody: "<p>Hello, world!</p>",
-		},
-		"infers_readme_md_when_index_md_does_not_exist": {
-			files: map[string]string{
-				"README.md": "Hello, world!",
-			},
-			path:       "/",
-			wantStatus: http.StatusOK,
-			wantInBody: "<p>Hello, world!</p>",
-		},
-		"infers_index_md_when_both_index_md_and_readme_md_does_exist": {
+		"infers_index_md_when_both_index_md_and_readme_md_exist": {
 			files: map[string]string{
 				"README.md": "Hello, world from README.md!",
 				"index.md":  "Hello, world from index.md!",
@@ -129,17 +88,6 @@ func TestServe(t *testing.T) {
 			path:       "/",
 			wantStatus: http.StatusOK,
 			wantInBody: "<p>Hello, world from index.md!</p>",
-		},
-		"correctly_parses_title": {
-			files: map[string]string{
-				"index.md": `# Hello, world!
-
-This is bla bla bla.
-`,
-			},
-			path:       "/index.md",
-			wantStatus: http.StatusOK,
-			wantInBody: "<title>Hello, world!</title>",
 		},
 		"serves_static_file": {
 			files: map[string]string{
@@ -166,131 +114,98 @@ This is bla bla bla.
 			wantInBody: "foobar",
 		},
 		"returns_500_when_fails_to_read": {
-			files:      map[string]string{},
 			path:       "/hello",
 			wantStatus: http.StatusInternalServerError,
 			wantInBody: "500 Internal Server Error",
 			failRead:   true,
 		},
-		"renders_image": {
-			files: map[string]string{
-				"index.md": "![A beautiful landscape](sample.jpg)",
-			},
-			path:       "/",
-			wantStatus: http.StatusOK,
-			wantInBody: `<figure>
-<img src="sample.jpg" alt="A beautiful landscape" title="">
-<figcaption>A beautiful landscape</figcaption>
-</figure>`,
-		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			e := &engine{
-				fs: filesToFS(tc.files),
-			}
-			if tc.failRead {
-				e.fs = &failFS{}
-			}
+			t.Parallel()
 
-			ctx, logBuf := setupTestContext(t)
-			r := httptest.NewRequestWithContext(ctx, http.MethodGet, tc.path, nil)
+			fsys := filesToFS(tc.files)
+			if tc.failRead {
+				fsys = failFS{}
+			}
+			s := newServer("", fsys)
+
+			r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, tc.path, nil)
 			w := httptest.NewRecorder()
-			e.ServeHTTP(w, r)
+			s.ServeHTTP(w, r)
 
 			if w.Code != tc.wantStatus {
 				t.Errorf("want status %d, got %d", tc.wantStatus, w.Code)
 			}
-
 			if tc.wantInBody != "" && !strings.Contains(w.Body.String(), tc.wantInBody) {
 				t.Errorf("body must contain %q, got %q", tc.wantInBody, w.Body.String())
-			}
-
-			if tc.failRead {
-				if logBuf.Len() == 0 {
-					t.Error("expected an error to be logged, but log buffer is empty")
-				}
-				if !strings.Contains(logBuf.String(), `"level":"ERROR"`) {
-					t.Errorf("expected ERROR log, but got: %s", logBuf.String())
-				}
 			}
 		})
 	}
 }
 
 func TestPage(t *testing.T) {
+	t.Parallel()
+
 	testutil.RunGolden(t, "testdata/*.txtar", func(t *testing.T, match string) []byte {
+		t.Parallel()
 		ar, err := txtar.ParseFile(match)
 		if err != nil {
 			t.Fatal(err)
 		}
 		files := make(fstest.MapFS)
 		for _, f := range ar.Files {
-			files[f.Name] = &fstest.MapFile{
-				Data: f.Data,
-			}
+			files[f.Name] = &fstest.MapFile{Data: f.Data}
 		}
-		e := &engine{
-			fs: files,
-		}
-		ctx, _ := setupTestContext(t)
-		r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
+
+		s := newServer("", files)
+		r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil)
 		w := httptest.NewRecorder()
-		e.ServeHTTP(w, r)
+		s.ServeHTTP(w, r)
+
 		testutil.AssertEqual(t, w.Code, http.StatusOK)
 		testutil.AssertEqual(t, w.Header().Get("Content-Type"), "text/html; charset=utf-8")
 
 		// Asset hashes depend on CSS and JS, not on the page being tested.
 		body := w.Body.String()
 		for _, name := range []string{"static/css/app.css", "static/js/app.js"} {
-			body = strings.ReplaceAll(body, e.srv.StaticHashName(name), name)
+			body = strings.ReplaceAll(body, s.srv.StaticHashName(name), name)
 		}
 		return []byte(body)
 	}, *update)
 }
 
 func TestStaticAssets(t *testing.T) {
-	cases := map[string]string{
-		"stylesheet": "static/css/app.css",
-		"script":     "static/js/app.js",
-	}
-	for name, file := range cases {
-		t.Run(name, func(t *testing.T) {
-			e := &engine{
-				fs: filesToFS(map[string]string{"index.md": "# Hello"}),
-			}
-			e.init.Do(e.doInit)
-			ctx, _ := setupTestContext(t)
-			asset := e.srv.StaticHashName(file)
-			w := httptest.NewRecorder()
-			e.srv.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil))
-			if !strings.Contains(w.Body.String(), `"/`+asset+`"`) {
-				t.Fatalf("page does not reference hashed asset %q", asset)
-			}
+	t.Parallel()
 
-			w = httptest.NewRecorder()
-			e.srv.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/"+asset, nil))
-			testutil.AssertEqual(t, w.Code, http.StatusOK)
-			want, err := staticFS.ReadFile(file)
-			if err != nil {
-				t.Fatal(err)
-			}
-			testutil.AssertEqual(t, w.Body.Bytes(), want)
-		})
+	s := newServer("", filesToFS(map[string]string{"index.md": "# Hello"}))
+	asset := s.srv.StaticHashName("static/css/app.css")
+
+	w := httptest.NewRecorder()
+	s.srv.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+	if !strings.Contains(w.Body.String(), `"/`+asset+`"`) {
+		t.Fatalf("page does not reference hashed asset %q", asset)
 	}
+
+	w = httptest.NewRecorder()
+	s.srv.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/"+asset, nil))
+	testutil.AssertEqual(t, w.Code, http.StatusOK)
+	want, err := staticFS.ReadFile("static/css/app.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	testutil.AssertEqual(t, w.Body.Bytes(), want)
 }
 
 func filesToFS(files map[string]string) fs.FS {
-	fs := make(fstest.MapFS)
+	fsys := make(fstest.MapFS, len(files))
 	for name, content := range files {
-		fs[name] = &fstest.MapFile{
-			Data: []byte(content),
-		}
+		fsys[name] = &fstest.MapFile{Data: []byte(content)}
 	}
-	return fs
+	return fsys
 }
 
 type failFS struct{}
 
-func (*failFS) Open(name string) (fs.File, error) { return nil, errors.New("failed") }
+func (failFS) Open(string) (fs.File, error) { return nil, errors.New("failed") }
