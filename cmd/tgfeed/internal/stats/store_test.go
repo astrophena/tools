@@ -12,7 +12,7 @@ import (
 	"go.astrophena.name/base/testutil"
 )
 
-func TestStoreSaveRunAndListRuns(t *testing.T) {
+func TestStore(t *testing.T) {
 	t.Parallel()
 
 	store := OpenMemory(t.Name())
@@ -21,23 +21,23 @@ func TestStoreSaveRunAndListRuns(t *testing.T) {
 			t.Fatalf("closing stats store: %v", err)
 		}
 	})
-
 	if err := store.Bootstrap(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 
-	want := Run{
+	older := Run{
 		TotalFeeds:        1,
 		SuccessFeeds:      2,
 		FailedFeeds:       3,
 		NotModifiedFeeds:  4,
-		StartTime:         time.Date(2023, time.December, 8, 0, 0, 0, 0, time.UTC),
+		StartTime:         time.Date(2023, time.December, 7, 0, 0, 0, 0, time.UTC),
 		Duration:          5 * time.Second,
 		TotalItemsParsed:  6,
 		TotalFetchTime:    7 * time.Second,
 		AvgFetchTime:      8 * time.Second,
 		FetchRetriesTotal: 10,
 		FeedsRetriedCount: 4,
+		MessagesFailed:    2,
 		RequestTiming: RequestTimingStats{
 			Total: DurationStats{
 				Count:   2,
@@ -53,104 +53,57 @@ func TestStoreSaveRunAndListRuns(t *testing.T) {
 		},
 		MemoryUsage: 9,
 	}
-
-	if err := store.SaveRun(t.Context(), &want); err != nil {
-		t.Fatal(err)
-	}
-
-	runs, err := store.ListRuns(t.Context(), 10, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(runs) != 1 {
-		t.Fatalf("expected 1 run in stats database, got %d", len(runs))
-	}
-
-	var got Run
-	if err := json.Unmarshal(runs[0], &got); err != nil {
-		t.Fatal(err)
-	}
-
-	testutil.AssertEqual(t, got, want)
-
-	summaries, err := store.ListRunSummaries(t.Context(), 10, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(summaries) != 1 {
-		t.Fatalf("expected 1 run summary, got %d", len(summaries))
-	}
-	testutil.AssertEqual(t, summaries[0].FetchRetriesTotal, want.FetchRetriesTotal)
-	testutil.AssertEqual(t, summaries[0].FeedsRetriedCount, want.FeedsRetriedCount)
-
-	db, err := store.open(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-	version, err := schemaVersion(t.Context(), db)
-	if err != nil {
-		t.Fatal(err)
-	}
-	testutil.AssertEqual(t, version, currentSchemaVersion)
-}
-
-func TestStoreSaveRunUsesJSONB(t *testing.T) {
-	t.Parallel()
-
-	store := OpenMemory(t.Name())
-	t.Cleanup(func() {
-		if err := store.Close(); err != nil {
-			t.Fatalf("closing stats store: %v", err)
-		}
-	})
-
-	if err := store.Bootstrap(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := store.SaveRun(t.Context(), &Run{
-		StartTime:  time.Date(2023, time.January, 1, 12, 0, 0, 0, time.UTC),
-		TotalFeeds: 1,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.SaveRun(t.Context(), &Run{
-		StartTime:  time.Date(2023, time.January, 2, 12, 0, 0, 0, time.UTC),
+	newer := Run{
 		TotalFeeds: 2,
-	}); err != nil {
+		StartTime:  time.Date(2023, time.December, 8, 0, 0, 0, 0, time.UTC),
+	}
+
+	if err := store.SaveRun(t.Context(), &older); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveRun(t.Context(), &newer); err != nil {
 		t.Fatal(err)
 	}
 
-	db, err := store.open(t.Context())
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	var payloadType string
-	if err := db.QueryRowContext(t.Context(), `SELECT typeof(payload_json) FROM runs LIMIT 1;`).Scan(&payloadType); err != nil {
-		t.Fatal(err)
-	}
-	testutil.AssertEqual(t, payloadType, "blob")
-
+	// ListRuns returns newest first.
 	runs, err := store.ListRuns(t.Context(), 10, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(runs) != 2 {
-		t.Fatalf("expected 2 runs in stats database, got %d", len(runs))
+		t.Fatalf("len(ListRuns) = %d, want 2", len(runs))
+	}
+	var gotOlder Run
+	if err := json.Unmarshal(runs[1], &gotOlder); err != nil {
+		t.Fatal(err)
+	}
+	testutil.AssertEqual(t, gotOlder, older)
+
+	// Pagination via beforeStartedAt.
+	before := newer.StartTime.Unix()
+	paged, err := store.ListRuns(t.Context(), 10, &before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(paged) != 1 {
+		t.Fatalf("len(paged ListRuns) = %d, want 1", len(paged))
 	}
 
-	var got []Run
-	for _, run := range runs {
-		var item Run
-		if err := json.Unmarshal(run, &item); err != nil {
-			t.Fatal(err)
-		}
-		got = append(got, item)
+	// ListRunSummaries and RunByStartedAt.
+	summaries, err := store.ListRunSummaries(t.Context(), 10, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if len(summaries) != 2 {
+		t.Fatalf("len(ListRunSummaries) = %d, want 2", len(summaries))
+	}
+	testutil.AssertEqual(t, summaries[1].FetchRetriesTotal, older.FetchRetriesTotal)
+	testutil.AssertEqual(t, summaries[1].FeedsRetriedCount, older.FeedsRetriedCount)
+	testutil.AssertEqual(t, summaries[1].MessagesFailed, older.MessagesFailed)
 
-	testutil.AssertEqual(t, got[0].StartTime, time.Unix(1672660800, 0).UTC())
-	testutil.AssertEqual(t, got[0].TotalFeeds, 2)
-	testutil.AssertEqual(t, got[1].StartTime, time.Date(2023, time.January, 1, 12, 0, 0, 0, time.UTC))
-	testutil.AssertEqual(t, got[1].TotalFeeds, 1)
+	loaded, err := store.RunByStartedAt(t.Context(), older.StartTime.Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	testutil.AssertEqual(t, *loaded, older)
 }

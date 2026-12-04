@@ -14,34 +14,31 @@ import (
 func TestRunFinalizeRequestTimingStats(t *testing.T) {
 	t.Parallel()
 
-	dns1 := 10 * time.Millisecond
-	dns2 := 20 * time.Millisecond
-	total1 := 100 * time.Millisecond
-	total2 := 200 * time.Millisecond
-	bodyRead := 50 * time.Millisecond
-
 	run := &Run{}
 	run.RecordRequestTimings(RequestTimingSample{
-		DNS:              &dns1,
-		ResponseBodyRead: &bodyRead,
-		Total:            &total1,
+		DNS:              new(10 * time.Millisecond),
+		ResponseBodyRead: new(50 * time.Millisecond),
+		Total:            new(100 * time.Millisecond),
 	})
 	run.RecordRequestTimings(RequestTimingSample{
-		DNS:   &dns2,
-		Total: &total2,
+		DNS:   new(20 * time.Millisecond),
+		Total: new(200 * time.Millisecond),
 	})
 	run.FinalizeRequestTimingStats()
 
-	testutil.AssertEqual(t, run.RequestTiming.DNS.Count, 2)
-	testutil.AssertEqual(t, run.RequestTiming.DNS.TotalMS, int64(30))
-	testutil.AssertEqual(t, run.RequestTiming.DNS.AvgMS, int64(15))
-	testutil.AssertEqual(t, run.RequestTiming.DNS.PercentileMS.P50, int64(10))
-	testutil.AssertEqual(t, run.RequestTiming.DNS.PercentileMS.P90, int64(20))
-	testutil.AssertEqual(t, run.RequestTiming.DNS.PercentileMS.Max, int64(20))
-
+	testutil.AssertEqual(t, run.RequestTiming.DNS, DurationStats{
+		Count:   2,
+		TotalMS: 30,
+		AvgMS:   15,
+		PercentileMS: PercentileStats{
+			P50: 10,
+			P90: 20,
+			P99: 20,
+			Max: 20,
+		},
+	})
 	testutil.AssertEqual(t, run.RequestTiming.ResponseBodyRead.Count, 1)
 	testutil.AssertEqual(t, run.RequestTiming.ResponseBodyRead.TotalMS, int64(50))
-
 	testutil.AssertEqual(t, run.RequestTiming.Total.Count, 2)
 	testutil.AssertEqual(t, run.RequestTiming.Total.TotalMS, int64(300))
 	testutil.AssertEqual(t, run.RequestTiming.Total.AvgMS, int64(150))

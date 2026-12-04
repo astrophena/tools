@@ -17,7 +17,7 @@ import (
 
 const topFeedStatCount = 5
 
-// Run stores aggregated statistics for one tgfeed execution.
+// Run stores aggregated statistics for a tgfeed execution.
 type Run struct {
 	TotalFeeds       int `json:"total_feeds"`
 	SuccessFeeds     int `json:"success_feeds"`
@@ -64,9 +64,9 @@ type Run struct {
 	SeenItemsPrunedTotal  int `json:"seen_items_pruned_total"`
 	StateBytesWritten     int `json:"state_bytes_written"`
 
-	TopSlowestFeeds []FeedStatsSummary `json:"top_slowest_feeds,omitempty"`
-	TopErrorFeeds   []FeedStatsSummary `json:"top_error_feeds,omitempty"`
-	TopNewItemFeeds []FeedStatsSummary `json:"top_new_item_feeds,omitempty"`
+	TopSlowestFeeds []FeedStats `json:"top_slowest_feeds,omitempty"`
+	TopErrorFeeds   []FeedStats `json:"top_error_feeds,omitempty"`
+	TopNewItemFeeds []FeedStats `json:"top_new_item_feeds,omitempty"`
 
 	MemoryUsage uint64 `json:"memory_usage"`
 
@@ -108,7 +108,7 @@ type RequestTimingSamples struct {
 	Total            []time.Duration
 }
 
-// RequestTimingSample stores timing information measured for one feed request.
+// RequestTimingSample stores timing information measured for a feed request.
 type RequestTimingSample struct {
 	DNS              *time.Duration
 	TCPConnect       *time.Duration
@@ -150,18 +150,8 @@ type RunSummary struct {
 	MemoryUsage    uint64          `json:"memory_usage"`
 }
 
-// FeedStats stores per-feed counters used for top-N summaries.
+// FeedStats stores per-feed counters and top-N summary entries.
 type FeedStats struct {
-	URL             string
-	FetchDuration   time.Duration
-	Failures        int
-	ItemsEnqueued   int
-	Retries         int
-	LastStatusClass int
-}
-
-// FeedStatsSummary stores feed metrics exposed in the public JSON payload.
-type FeedStatsSummary struct {
 	URL             string        `json:"url"`
 	FetchDuration   time.Duration `json:"fetch_duration"`
 	Failures        int           `json:"failures"`
@@ -170,13 +160,13 @@ type FeedStatsSummary struct {
 	LastStatusClass int           `json:"last_status_class"`
 }
 
-// FeedItemDecisionReason classifies why an item was skipped.
-type FeedItemDecisionReason int
+// SkipReason classifies why a feed item was skipped.
+type SkipReason int
 
 const (
-	FeedItemSkipReasonUnknown FeedItemDecisionReason = iota
-	FeedItemSkipReasonOld
-	FeedItemSkipReasonSeen
+	SkipUnknown SkipReason = iota
+	SkipOld
+	SkipSeen
 )
 
 // FeedStats returns mutable per-feed statistics.
@@ -185,15 +175,13 @@ func (r *Run) FeedStats(url string) *FeedStats {
 		r.FeedStatsByURL = make(map[string]*FeedStats)
 	}
 	if _, ok := r.FeedStatsByURL[url]; !ok {
-		r.FeedStatsByURL[url] = &FeedStats{
-			URL: url,
-		}
+		r.FeedStatsByURL[url] = &FeedStats{URL: url}
 	}
 	return r.FeedStatsByURL[url]
 }
 
-// QuantilesMS returns latency percentiles in milliseconds.
-func QuantilesMS(samples []time.Duration) PercentileStats {
+// PercentilesMS returns latency percentiles in milliseconds.
+func PercentilesMS(samples []time.Duration) PercentileStats {
 	if len(samples) == 0 {
 		return PercentileStats{}
 	}
@@ -216,41 +204,33 @@ func percentileValue(sorted []int64, percentile float64) int64 {
 	return sorted[idx]
 }
 
-// TopFeedStats calculates top-N feed summaries according to provided comparator.
-func TopFeedStats(input map[string]*FeedStats, less func(a *FeedStats, b *FeedStats) int) []FeedStatsSummary {
+// TopFeedStats returns up to 5 feed stats ordered by less.
+func TopFeedStats(input map[string]*FeedStats, less func(a, b *FeedStats) int) []FeedStats {
 	all := slices.SortedFunc(maps.Values(input), less)
 	all = all[:min(topFeedStatCount, len(all))]
-	result := make([]FeedStatsSummary, 0, len(all))
+	result := make([]FeedStats, 0, len(all))
 	for _, item := range all {
-		result = append(result, FeedStatsSummary{
-			URL:             item.URL,
-			FetchDuration:   item.FetchDuration,
-			Failures:        item.Failures,
-			ItemsEnqueued:   item.ItemsEnqueued,
-			Retries:         item.Retries,
-			LastStatusClass: item.LastStatusClass,
-		})
+		result = append(result, *item)
 	}
 	return result
 }
 
-// RecordRequestTimings records timing samples for one feed request.
-func (r *Run) RecordRequestTimings(sample RequestTimingSample) {
-	appendSample := func(samples *[]time.Duration, value *time.Duration) {
-		if value == nil {
-			return
-		}
+func appendDuration(samples *[]time.Duration, value *time.Duration) {
+	if value != nil {
 		*samples = append(*samples, *value)
 	}
+}
 
-	appendSample(&r.RequestTimings.DNS, sample.DNS)
-	appendSample(&r.RequestTimings.TCPConnect, sample.TCPConnect)
-	appendSample(&r.RequestTimings.TLSHandshake, sample.TLSHandshake)
-	appendSample(&r.RequestTimings.RequestWrite, sample.RequestWrite)
-	appendSample(&r.RequestTimings.ResponseWait, sample.ResponseWait)
-	appendSample(&r.RequestTimings.TimeToFirstByte, sample.TimeToFirstByte)
-	appendSample(&r.RequestTimings.ResponseBodyRead, sample.ResponseBodyRead)
-	appendSample(&r.RequestTimings.Total, sample.Total)
+// RecordRequestTimings records timing samples for a feed request.
+func (r *Run) RecordRequestTimings(sample RequestTimingSample) {
+	appendDuration(&r.RequestTimings.DNS, sample.DNS)
+	appendDuration(&r.RequestTimings.TCPConnect, sample.TCPConnect)
+	appendDuration(&r.RequestTimings.TLSHandshake, sample.TLSHandshake)
+	appendDuration(&r.RequestTimings.RequestWrite, sample.RequestWrite)
+	appendDuration(&r.RequestTimings.ResponseWait, sample.ResponseWait)
+	appendDuration(&r.RequestTimings.TimeToFirstByte, sample.TimeToFirstByte)
+	appendDuration(&r.RequestTimings.ResponseBodyRead, sample.ResponseBodyRead)
+	appendDuration(&r.RequestTimings.Total, sample.Total)
 }
 
 // FinalizeRequestTimingStats calculates aggregate request timing statistics.
@@ -279,7 +259,7 @@ func durationStatsMS(samples []time.Duration) DurationStats {
 		Count:        len(samples),
 		TotalMS:      total.Milliseconds(),
 		AvgMS:        (total / time.Duration(len(samples))).Milliseconds(),
-		PercentileMS: QuantilesMS(samples),
+		PercentileMS: PercentilesMS(samples),
 	}
 }
 
@@ -289,13 +269,13 @@ func (r *Run) AddHTTPStatusClass(url string, statusCode int) {
 	r.FeedStats(url).LastStatusClass = class
 	switch class {
 	case 2:
-		r.HTTP2xxCount += 1
+		r.HTTP2xxCount++
 	case 3:
-		r.HTTP3xxCount += 1
+		r.HTTP3xxCount++
 	case 4:
-		r.HTTP4xxCount += 1
+		r.HTTP4xxCount++
 	case 5:
-		r.HTTP5xxCount += 1
+		r.HTTP5xxCount++
 	}
 }
 
@@ -313,12 +293,12 @@ func (r *Run) ClassifyFailure(url string, err error) {
 	}
 }
 
-// RecordItemDecision counts item skip reasons.
-func (r *Run) RecordItemDecision(reason FeedItemDecisionReason) {
+// RecordSkip counts item skip reasons.
+func (r *Run) RecordSkip(reason SkipReason) {
 	switch reason {
-	case FeedItemSkipReasonOld:
-		r.ItemsSkippedOldTotal += 1
-	case FeedItemSkipReasonSeen:
-		r.ItemsDedupedTotal += 1
+	case SkipOld:
+		r.ItemsSkippedOldTotal++
+	case SkipSeen:
+		r.ItemsDedupedTotal++
 	}
 }

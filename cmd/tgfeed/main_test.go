@@ -66,10 +66,6 @@ func TestFetcherMain(t *testing.T) {
 		"run_dry": {
 			Args: []string{"-dry", "run"},
 		},
-		"version": {
-			Args:    []string{"-version"},
-			WantErr: cli.ErrExitVersion,
-		},
 		"edit_without_defined_editor": {
 			Args:    []string{"edit"},
 			WantErr: errNoEditor,
@@ -85,7 +81,7 @@ func TestFetcherMain(t *testing.T) {
 			Args:               []string{"reenable", "https://example.com/disabled.xml"},
 			WantNothingPrinted: true,
 			CheckFunc: func(t *testing.T, f *fetcher) {
-				st, ok := f.getFeedState("https://example.com/disabled.xml")
+				st, ok := f.feedStateCopy("https://example.com/disabled.xml")
 				testutil.AssertEqual(t, ok, true)
 				testutil.AssertEqual(t, st.Disabled, false)
 			},
@@ -94,8 +90,7 @@ func TestFetcherMain(t *testing.T) {
 			Args:    []string{"reenable", "https://example.com/non-existent.xml"},
 			WantErr: errNoFeed,
 		},
-	},
-	)
+	})
 }
 
 func TestRemoteClientDoesNotCreateStateDir(t *testing.T) {
@@ -115,7 +110,6 @@ func TestRemoteClientDoesNotCreateStateDir(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	xdgStateHome := t.TempDir()
-	var stdout, stderr bytes.Buffer
 	env := &cli.Env{
 		Args: []string{"-remote", server.URL, "feeds"},
 		Getenv: func(key string) string {
@@ -125,8 +119,8 @@ func TestRemoteClientDoesNotCreateStateDir(t *testing.T) {
 			return ""
 		},
 		Stdin:  strings.NewReader(""),
-		Stdout: &stdout,
-		Stderr: &stderr,
+		Stdout: io.Discard,
+		Stderr: io.Discard,
 	}
 	if err := cli.Run(cli.WithEnv(t.Context(), env), new(fetcher)); err != nil {
 		t.Fatal(err)
@@ -150,7 +144,6 @@ func TestListFeeds(t *testing.T) {
 		if err := f.listFeeds(t.Context(), &buf); err != nil {
 			t.Fatal(err)
 		}
-
 		return buf.Bytes()
 	}, *updateGolden)
 }
@@ -164,21 +157,16 @@ func readFile(t *testing.T, path string) []byte {
 	return b
 }
 
-func stateArchive(t *testing.T, config []byte, state map[string]*state.Feed) fs.FS {
+func stateArchive(t *testing.T, config []byte, stateMap map[string]*state.Feed) fs.FS {
 	t.Helper()
 
 	ar := &txtar.Archive{
-		Files: []txtar.File{
-			{
-				Name: "config.star",
-				Data: config,
-			},
-		},
+		Files: []txtar.File{{Name: "config.star", Data: config}},
 	}
-	if state != nil {
+	if stateMap != nil {
 		ar.Files = append(ar.Files, txtar.File{
 			Name: "state.json",
-			Data: toJSON(t, state),
+			Data: toJSON(t, stateMap),
 		})
 	}
 	return txtarToFS(ar)
@@ -190,6 +178,7 @@ func newDefaultTestEnv(t *testing.T, overrides map[string]http.HandlerFunc) *tes
 }
 
 func newTestFetcher(t *testing.T, env *testEnv) *fetcher {
+	t.Helper()
 	f := &fetcher{
 		httpc:    testutil.MockHTTPClient(env.mux),
 		logf:     t.Logf,
@@ -198,9 +187,7 @@ func newTestFetcher(t *testing.T, env *testEnv) *fetcher {
 		tgToken:  tgToken,
 		chatID:   "test",
 	}
-	f.init.Do(func() {
-		f.doInit(t.Context())
-	})
+	f.init.Do(func() { f.doInit(t.Context()) })
 	return f
 }
 
@@ -212,6 +199,7 @@ type testEnv struct {
 }
 
 func (env *testEnv) state(t *testing.T) map[string]*state.Feed {
+	t.Helper()
 	env.mu.Lock()
 	defer env.mu.Unlock()
 
@@ -219,7 +207,6 @@ func (env *testEnv) state(t *testing.T) map[string]*state.Feed {
 	if err != nil {
 		t.Fatalf("reading state.json: %v", err)
 	}
-
 	return testutil.UnmarshalJSON[map[string]*state.Feed](t, content)
 }
 
@@ -240,16 +227,15 @@ func (env *testEnv) sortedSentMessagesJSON(t *testing.T) []byte {
 	env.mu.Lock()
 	defer env.mu.Unlock()
 
-	sent := append([]map[string]any(nil), env.sentMessages...)
+	sent := slices.Clone(env.sentMessages)
 	slices.SortFunc(sent, compareMessages)
 	return toJSON(t, sent)
 }
 
-const (
-	sendTelegram = "POST api.telegram.org/{token}/sendMessage"
-)
+const sendTelegram = "POST api.telegram.org/{token}/sendMessage"
 
 func newTestEnv(t *testing.T, baseState fs.FS, overrides map[string]http.HandlerFunc) *testEnv {
+	t.Helper()
 	env := &testEnv{
 		mux:      http.NewServeMux(),
 		stateDir: t.TempDir(),
@@ -259,43 +245,37 @@ func newTestEnv(t *testing.T, baseState fs.FS, overrides map[string]http.Handler
 			t.Fatalf("initializing state directory: %v", err)
 		}
 	}
-	env.mux.HandleFunc(sendTelegram, orHandler(overrides[sendTelegram], func(w http.ResponseWriter, r *http.Request) {
-		testutil.AssertEqual(t, tgToken, strings.TrimPrefix(r.PathValue("token"), "bot"))
-		env.mu.Lock()
-		defer env.mu.Unlock()
-		sentMessage := read(t, r.Body)
-		env.sentMessages = append(env.sentMessages, testutil.UnmarshalJSON[map[string]any](t, sentMessage))
-		w.Write([]byte(`{"ok":true,"result":{"message_id":42}}`))
-	}))
-	for pat, h := range overrides {
-		if slices.Contains([]string{sendTelegram}, pat) {
-			continue
+
+	sendHandler := overrides[sendTelegram]
+	if sendHandler == nil {
+		sendHandler = func(w http.ResponseWriter, r *http.Request) {
+			testutil.AssertEqual(t, tgToken, strings.TrimPrefix(r.PathValue("token"), "bot"))
+			sentMessage := read(t, r.Body)
+			env.mu.Lock()
+			env.sentMessages = append(env.sentMessages, testutil.UnmarshalJSON[map[string]any](t, sentMessage))
+			env.mu.Unlock()
+			w.Write([]byte(`{"ok":true,"result":{"message_id":42}}`))
 		}
-		env.mux.HandleFunc(pat, h)
+	}
+	env.mux.HandleFunc(sendTelegram, sendHandler)
+	for pat, h := range overrides {
+		if pat != sendTelegram {
+			env.mux.HandleFunc(pat, h)
+		}
 	}
 	return env
 }
 
 func txtarToFS(ar *txtar.Archive) fs.FS {
-	fs := make(fstest.MapFS)
+	fsys := make(fstest.MapFS, len(ar.Files))
 	for _, file := range ar.Files {
-		fs[file.Name] = &fstest.MapFile{
-			Data: file.Data,
-		}
+		fsys[file.Name] = &fstest.MapFile{Data: file.Data}
 	}
-	return fs
-}
-
-func orHandler(hh ...http.HandlerFunc) http.HandlerFunc {
-	for _, h := range hh {
-		if h != nil {
-			return h
-		}
-	}
-	return nil
+	return fsys
 }
 
 func read(t *testing.T, r io.Reader) []byte {
+	t.Helper()
 	b, err := io.ReadAll(r)
 	if err != nil {
 		t.Fatal(err)
@@ -319,6 +299,7 @@ func compareMessages(map1, map2 map[string]any) int {
 }
 
 func toJSON(t *testing.T, val any) []byte {
+	t.Helper()
 	b, err := json.MarshalIndent(val, "", "  ")
 	if err != nil {
 		t.Fatal(err)

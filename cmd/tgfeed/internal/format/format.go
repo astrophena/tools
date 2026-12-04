@@ -8,12 +8,10 @@ package format
 import (
 	"cmp"
 	"fmt"
-	urlpkg "net/url"
-	"regexp"
+	"net/url"
 	"strings"
-	"sync"
 
-	"go.astrophena.name/tools/cmd/tgfeed/internal/sender"
+	"go.astrophena.name/base/tgbot"
 	"go.astrophena.name/tools/internal/starlark/go2star"
 
 	"github.com/mmcdole/gofeed"
@@ -21,56 +19,36 @@ import (
 	"go.starlark.net/starlarkstruct"
 )
 
-var nonAlphaNumRe = sync.OnceValue(func() *regexp.Regexp {
-	return regexp.MustCompile("[^a-zA-Z0-9/]+")
-})
-
 // Feed carries formatting-relevant feed metadata.
 type Feed struct {
-	// URL is the feed source URL.
-	URL string
-	// Title is the human-readable feed title.
-	Title string
-	// Digest controls digest-style rendering.
+	URL    string
+	Title  string
 	Digest bool
 }
 
 // Update contains feed metadata and items to render.
 type Update struct {
-	// Feed holds metadata for the current feed.
-	Feed Feed
-	// Items are parsed feed items to render.
+	Feed  Feed
 	Items []*gofeed.Item
 }
 
-// Rendered is a fully rendered outgoing message.
+// Rendered is a formatted outgoing message.
 type Rendered struct {
-	// Body is the final message body.
-	Body string
-	// Actions are optional inline keyboard rows.
-	Actions []sender.ActionRow
-	// DisablePreview controls link preview rendering.
-	DisablePreview bool
-	// Media are optional media attachments (photos, videos).
-	Media []sender.Media
+	Text               string
+	Keyboard           [][]tgbot.Button
+	DisableLinkPreview bool
+	Media              []tgbot.Media
 }
 
-// ValidationError indicates invalid formatter output.
+// ValidationError reports invalid Starlark formatter output.
 type ValidationError struct {
-	// Reason is a stable category, such as "invalid_type" or
-	// "invalid_field_type".
-	Reason string
-	// ValueType is the unexpected Starlark type name.
+	Reason    string
 	ValueType string
-	// TupleLen is the invalid tuple length.
-	TupleLen int
-	// Field names the invalid logical field.
-	Field string
-	// FieldType is the unexpected type for Field.
+	TupleLen  int
+	Field     string
 	FieldType string
 }
 
-// Error returns a short diagnostic for invalid formatter output.
 func (e *ValidationError) Error() string {
 	switch e.Reason {
 	case "invalid_type":
@@ -86,8 +64,8 @@ func (e *ValidationError) Error() string {
 	}
 }
 
-// BuildFormatInput builds formatter input for [CallStarlarkFormatter] and a
-// fallback title for [DefaultUpdateMessage].
+// BuildFormatInput builds formatter input for [CallStarlarkFormatter]
+// and a fallback title for [DefaultUpdateMessage].
 //
 // Update.Items must contain at least one item.
 func BuildFormatInput(u Update) (starlark.Value, string) {
@@ -104,7 +82,6 @@ func BuildFormatInput(u Update) (starlark.Value, string) {
 }
 
 // CallStarlarkFormatter evaluates the feed format function.
-//
 // Parse the returned value with [ParseFormattedMessage].
 func CallStarlarkFormatter(formatFn *starlark.Function, items starlark.Value, print func(msg string)) (starlark.Value, error) {
 	return starlark.Call(
@@ -118,13 +95,11 @@ func CallStarlarkFormatter(formatFn *starlark.Function, items starlark.Value, pr
 }
 
 // ParseFormattedMessage decodes a string or a (text, keyboard?, media?) tuple.
-// It returns a [ValidationError] for an invalid value.
+// It returns a [*ValidationError] for an invalid value.
 func ParseFormattedMessage(v starlark.Value) (Rendered, error) {
 	switch val := v.(type) {
 	case starlark.String:
-		return Rendered{
-			Body: val.GoString(),
-		}, nil
+		return Rendered{Text: val.GoString()}, nil
 	case starlark.Tuple:
 		if len(val) < 1 || len(val) > 3 {
 			return Rendered{}, &ValidationError{
@@ -148,15 +123,13 @@ func ParseFormattedMessage(v starlark.Value) (Rendered, error) {
 			}
 		}
 
-		r := Rendered{
-			Body: s.GoString(),
-		}
+		r := Rendered{Text: s.GoString()}
 		if len(val) >= 2 {
-			actions, err := parseInlineKeyboard(val[1])
+			keyboard, err := parseInlineKeyboard(val[1])
 			if err != nil {
 				return Rendered{}, err
 			}
-			r.Actions = actions
+			r.Keyboard = keyboard
 		}
 		if len(val) >= 3 {
 			media, err := parseMediaList(val[2])
@@ -174,7 +147,7 @@ func ParseFormattedMessage(v starlark.Value) (Rendered, error) {
 	}
 }
 
-func parseMediaList(v starlark.Value) ([]sender.Media, error) {
+func parseMediaList(v starlark.Value) ([]tgbot.Media, error) {
 	list, ok := v.(*starlark.List)
 	if !ok {
 		return nil, &ValidationError{
@@ -184,26 +157,25 @@ func parseMediaList(v starlark.Value) ([]sender.Media, error) {
 		}
 	}
 
-	media := make([]sender.Media, 0, list.Len())
+	media := make([]tgbot.Media, 0, list.Len())
 	for mediaValue := range list.Elements() {
 		mediaDict, ok := mediaValue.(*starlark.Dict)
 		if !ok {
 			continue
 		}
 		kind := stringField(mediaDict, "type")
-		url := stringField(mediaDict, "url")
-		if kind != "" && url != "" {
-			media = append(media, sender.Media{
+		mediaURL := stringField(mediaDict, "url")
+		if kind != "" && mediaURL != "" {
+			media = append(media, tgbot.Media{
 				Type: kind,
-				URL:  url,
+				URL:  mediaURL,
 			})
 		}
 	}
-
 	return media, nil
 }
 
-func parseInlineKeyboard(v starlark.Value) ([]sender.ActionRow, error) {
+func parseInlineKeyboard(v starlark.Value) ([][]tgbot.Button, error) {
 	list, ok := v.(*starlark.List)
 	if !ok {
 		return nil, &ValidationError{
@@ -213,38 +185,33 @@ func parseInlineKeyboard(v starlark.Value) ([]sender.ActionRow, error) {
 		}
 	}
 
-	rows := make([]sender.ActionRow, 0, list.Len())
+	rows := make([][]tgbot.Button, 0, list.Len())
 	for rowValue := range list.Elements() {
 		rowList, ok := rowValue.(*starlark.List)
 		if !ok {
 			continue
 		}
 
-		buttons := make([]sender.Action, 0, rowList.Len())
+		buttons := make([]tgbot.Button, 0, rowList.Len())
 		for buttonValue := range rowList.Elements() {
 			buttonDict, ok := buttonValue.(*starlark.Dict)
 			if !ok {
 				continue
 			}
-			if button, ok := parseInlineKeyboardButton(buttonDict); ok {
-				buttons = append(buttons, button)
+			text := stringField(buttonDict, "text")
+			link := stringField(buttonDict, "url")
+			if text != "" && link != "" {
+				buttons = append(buttons, tgbot.Button{
+					Text: text,
+					URL:  link,
+				})
 			}
 		}
 		if len(buttons) > 0 {
 			rows = append(rows, buttons)
 		}
 	}
-
 	return rows, nil
-}
-
-func parseInlineKeyboardButton(button *starlark.Dict) (sender.Action, bool) {
-	label := stringField(button, "text")
-	url := stringField(button, "url")
-	return sender.Action{
-		Label: label,
-		URL:   url,
-	}, label != "" && url != ""
 }
 
 func stringField(dict *starlark.Dict, key string) string {
@@ -265,44 +232,47 @@ func DefaultUpdateMessage(u Update, defaultTitle, messageTemplate string) Render
 			fmt.Fprintf(&msg, "• <a href=%q>%s</a>\n", item.Link, cmp.Or(item.Title, item.Link))
 		}
 		return Rendered{
-			Body:           msg.String(),
-			DisablePreview: true,
+			Text:               msg.String(),
+			DisableLinkPreview: true,
 		}
 	}
 
 	item := u.Items[0]
 	msg := fmt.Sprintf(messageTemplate, defaultTitle, item.Link)
-	if url, err := urlpkg.Parse(item.Link); err == nil {
-		switch url.Hostname() {
+	if parsed, err := url.Parse(item.Link); err == nil {
+		switch parsed.Hostname() {
 		case "t.me":
 			msg += " #tg"
 		case "www.youtube.com":
 			msg += " #youtube"
 		default:
-			msg += " #" + nonAlphaNumRe().ReplaceAllString(url.Hostname(), "")
+			msg += " #" + sanitizeHashtag(parsed.Hostname())
 		}
 	}
 
-	var actions []sender.ActionRow
+	var keyboard [][]tgbot.Button
 	if strings.HasPrefix(item.GUID, "https://news.ycombinator.com/item?id=") {
-		actions = []sender.ActionRow{
-			{
-				{
-					Label: "↪ Hacker News",
-					URL:   item.GUID,
-				},
-			},
-		}
+		keyboard = [][]tgbot.Button{{
+			{Text: "↪ Hacker News", URL: item.GUID},
+		}}
 	}
 
 	return Rendered{
-		Body:    msg,
-		Actions: actions,
+		Text:     msg,
+		Keyboard: keyboard,
 	}
 }
 
-// ItemToStarlark converts an RSS item into a Starlark struct used by feed
-// formatter functions.
+func sanitizeHashtag(s string) string {
+	return strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			return r
+		}
+		return -1
+	}, s)
+}
+
+// ItemToStarlark converts an RSS item into a Starlark struct for feed rules and formatters.
 func ItemToStarlark(item *gofeed.Item) starlark.Value {
 	categories := make([]starlark.Value, 0, len(item.Categories))
 	for _, category := range item.Categories {

@@ -6,46 +6,53 @@ package retry
 
 import (
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.astrophena.name/base/testutil"
 )
 
-func TestUnknown(t *testing.T) {
-	backoff, retryable := Retryable("invalid.localhost", []byte(`{}`))
-	testutil.AssertEqual(t, backoff, time.Duration(0))
-	testutil.AssertEqual(t, retryable, false)
-}
-
-func TestTelegramRSSBridge(t *testing.T) {
+func TestFromBody(t *testing.T) {
 	t.Parallel()
 
 	cases := map[string]struct {
+		host  string
 		body  string
 		want  time.Duration
 		found bool
 	}{
+		"unknown_host": {
+			host:  "invalid.localhost",
+			body:  `{}`,
+			want:  0,
+			found: false,
+		},
 		"flood_wait": {
+			host:  "tg.i-c-a.su",
 			body:  `{"errors":["FLOOD_WAIT_42"]}`,
 			want:  42 * time.Second,
 			found: true,
 		},
 		"unlock_access": {
+			host:  "tg.i-c-a.su",
 			body:  `{"errors":["Time to unlock access: 01:02:03"]}`,
 			want:  1*time.Hour + 2*time.Minute + 3*time.Second,
 			found: true,
 		},
 		"mixed_errors_picks_first_valid": {
+			host:  "tg.i-c-a.su",
 			body:  `{"errors":[123,"oops","FLOOD_WAIT_5"]}`,
 			want:  5 * time.Second,
 			found: true,
 		},
 		"unknown_format": {
+			host:  "tg.i-c-a.su",
 			body:  `{"errors":["something else"]}`,
 			want:  0,
 			found: false,
 		},
 		"invalid_json": {
+			host:  "tg.i-c-a.su",
 			body:  `{`,
 			want:  0,
 			found: false,
@@ -54,69 +61,55 @@ func TestTelegramRSSBridge(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			got, found := Retryable("tg.i-c-a.su", []byte(tc.body))
+			got, found := FromBody(tc.host, []byte(tc.body))
 			testutil.AssertEqual(t, found, tc.found)
 			testutil.AssertEqual(t, got, tc.want)
 		})
 	}
 }
 
-func TestRetryAfter(t *testing.T) {
+func TestAfter(t *testing.T) {
 	t.Parallel()
 
 	cases := map[string]struct {
-		header string
+		header func(now time.Time) string
 		want   time.Duration
 		found  bool
 	}{
 		"empty": {
-			header: "",
-			want:   0,
-			found:  false,
+			header: func(time.Time) string { return "" },
 		},
-		"delay-seconds": {
-			header: "120",
+		"delay_seconds": {
+			header: func(time.Time) string { return "120" },
 			want:   120 * time.Second,
 			found:  true,
 		},
 		"invalid_delay_seconds": {
-			header: "-5",
-			want:   0,
-			found:  false,
+			header: func(time.Time) string { return "-5" },
 		},
 		"http_date_future": {
-			header: time.Now().Add(5 * time.Minute).Format(time.RFC1123),
+			header: func(now time.Time) string { return now.Add(5 * time.Minute).Format(time.RFC1123) },
 			want:   5 * time.Minute,
-			found:  true, // exact duration might be slightly less, handled below
+			found:  true,
 		},
 		"http_date_past": {
-			header: time.Now().Add(-5 * time.Minute).Format(time.RFC1123),
+			header: func(now time.Time) string { return now.Add(-5 * time.Minute).Format(time.RFC1123) },
 			want:   0,
 			found:  true,
 		},
 		"invalid_format": {
-			header: "not a date or number",
-			want:   0,
-			found:  false,
+			header: func(time.Time) string { return "not a date or number" },
 		},
 	}
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
-			got, found := RetryAfter(tc.header)
-			testutil.AssertEqual(t, found, tc.found)
-			// For future dates, allow a small time drift delta.
-			if tc.found && tc.want > 0 {
-				diff := got - tc.want
-				if diff < 0 {
-					diff = -diff
-				}
-				if diff > time.Second {
-					t.Errorf("RetryAfter(%q) duration = %v; want ~%v", tc.header, got, tc.want)
-				}
-			} else {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				got, found := After(tc.header(time.Now()))
+				testutil.AssertEqual(t, found, tc.found)
 				testutil.AssertEqual(t, got, tc.want)
-			}
+			})
 		})
 	}
 }

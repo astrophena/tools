@@ -6,7 +6,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,20 +14,10 @@ import (
 	"go.astrophena.name/tools/cmd/tgfeed/internal/ghnotify"
 )
 
-// Special feed support.
-
 func isSpecialFeed(url string) bool { return strings.HasPrefix(url, "tgfeed://") }
 
 func (f *fetcher) handleSpecialFeed(req *http.Request) (*http.Response, error) {
-	if !isSpecialFeed(req.URL.String()) {
-		return nil, errors.New("not a special feed")
-	}
-
-	var (
-		h   http.Handler
-		rec = httptest.NewRecorder()
-	)
-
+	var h http.Handler
 	switch typ := req.URL.Host; typ {
 	case "github-notifications":
 		h = ghnotify.Handler(f.ghToken, f.slog, f.httpc)
@@ -36,6 +25,7 @@ func (f *fetcher) handleSpecialFeed(req *http.Request) (*http.Response, error) {
 		return nil, fmt.Errorf("unknown special feed type %s", typ)
 	}
 
+	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	return rec.Result(), nil
 }

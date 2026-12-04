@@ -15,8 +15,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,10 +22,15 @@ import (
 	_ "github.com/tailscale/sqlite"
 )
 
-const dbFileName = "stats.sqlite3"
-const defaultListLimit = 100
+const (
+	dbFileName       = "stats.sqlite3"
+	defaultListLimit = 100
+)
 
-const currentSchemaVersion = 2
+var migrations = [...]string{
+	"migrations/1-initial.sql",
+	"migrations/2-jsonb.sql",
+}
 
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
@@ -39,6 +42,7 @@ type Store struct {
 	path     string
 	uri      string
 	readOnly bool
+	memdb    bool
 }
 
 // OpenWriter opens a read-write store for tgfeed run mode.
@@ -68,8 +72,9 @@ func OpenMemory(name string) *Store {
 	}
 	uri := "file:/" + name + "?vfs=memdb"
 	return &Store{
-		path: uri,
-		uri:  uri,
+		path:  uri,
+		uri:   uri,
+		memdb: true,
 	}
 }
 
@@ -91,8 +96,8 @@ func (s *Store) Bootstrap(ctx context.Context) error {
 	if s.readOnly {
 		return nil
 	}
-	if !strings.Contains(s.uri, "vfs=memdb") {
-		if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+	if !s.memdb {
+		if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
 			return err
 		}
 	}
@@ -100,8 +105,7 @@ func (s *Store) Bootstrap(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-
-	return s.bootstrapMigrations(ctx, db)
+	return s.applyMigrations(ctx, db)
 }
 
 // SaveRun appends a run snapshot.
@@ -158,7 +162,7 @@ func (s *Store) ListRuns(ctx context.Context, limit int, beforeStartedAt *int64)
 
 // ListRunSummaries returns lightweight run rows for dashboard overview panels.
 func (s *Store) ListRunSummaries(ctx context.Context, limit int, beforeStartedAt *int64) ([]RunSummary, error) {
-	query := `SELECT
+	const query = `SELECT
 	started_at_unix,
 	duration_ms,
 	total_feeds,
@@ -167,7 +171,7 @@ func (s *Store) ListRunSummaries(ctx context.Context, limit int, beforeStartedAt
 	COALESCE(CAST(json_extract(payload_json, '$.not_modified_feeds') AS INTEGER), 0) AS not_modified_feeds,
 	COALESCE(CAST(json_extract(payload_json, '$.messages_attempted') AS INTEGER), 0) AS messages_attempted,
 	COALESCE(CAST(json_extract(payload_json, '$.messages_sent') AS INTEGER), 0) AS messages_sent,
-	COALESCE(CAST(json_extract(payload_json, '$.messages_failed') AS INTEGER), 0) AS messages_failed,
+	messages_failed,
 	COALESCE(CAST(json_extract(payload_json, '$.fetch_retries_total') AS INTEGER), 0) AS fetch_retries_total,
 	COALESCE(CAST(json_extract(payload_json, '$.feeds_retried_count') AS INTEGER), 0) AS feeds_retried_count,
 	COALESCE(CAST(json_extract(payload_json, '$.fetch_latency_ms.p50') AS INTEGER), 0) AS fetch_latency_p50,
@@ -220,8 +224,8 @@ FROM runs`
 	return res, nil
 }
 
-// GetRunByStartedAt returns a full JSON payload for a run with the given start time.
-func (s *Store) GetRunByStartedAt(ctx context.Context, startedAtUnix int64) (json.RawMessage, error) {
+// RunJSON returns the raw JSON payload for the run starting at startedAtUnix.
+func (s *Store) RunJSON(ctx context.Context, startedAtUnix int64) (json.RawMessage, error) {
 	db, err := s.open(ctx)
 	if err != nil {
 		return nil, err
@@ -238,11 +242,9 @@ func (s *Store) GetRunByStartedAt(ctx context.Context, startedAtUnix int64) (jso
 	return json.RawMessage(payload), nil
 }
 
-// LoadRunByStartedAt returns a decoded run with the given start time.
-func (s *Store) LoadRunByStartedAt(ctx context.Context, startedAtUnix int64) (*Run, error) {
-	// Raw payload access remains available to the public stats API, while typed
-	// consumers use this helper and keep storage decoding inside the package.
-	payload, err := s.GetRunByStartedAt(ctx, startedAtUnix)
+// RunByStartedAt returns the decoded run starting at startedAtUnix.
+func (s *Store) RunByStartedAt(ctx context.Context, startedAtUnix int64) (*Run, error) {
+	payload, err := s.RunJSON(ctx, startedAtUnix)
 	if err != nil {
 		return nil, err
 	}
@@ -279,7 +281,11 @@ func (s *Store) open(ctx context.Context) (*sql.DB, error) {
 		return s.db, nil
 	}
 
-	db, err := sql.Open("sqlite3", sqliteURIWithPragma(s.uri, "busy_timeout(5000)"))
+	sep := "?"
+	if strings.Contains(s.uri, "?") {
+		sep = "&"
+	}
+	db, err := sql.Open("sqlite3", s.uri+sep+"_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, fmt.Errorf("open SQLite %q: %w", s.path, err)
 	}
@@ -293,97 +299,35 @@ func (s *Store) open(ctx context.Context) (*sql.DB, error) {
 	return db, nil
 }
 
-func (s *Store) bootstrapMigrations(ctx context.Context, db *sql.DB) error {
-	version, err := schemaVersion(ctx, db)
-	if err != nil {
-		return err
+func (s *Store) applyMigrations(ctx context.Context, db *sql.DB) error {
+	var version int
+	if err := db.QueryRowContext(ctx, `PRAGMA user_version;`).Scan(&version); err != nil {
+		return fmt.Errorf("query stats schema version: %w", err)
 	}
-	if version > currentSchemaVersion {
-		return fmt.Errorf("stats schema version %d is newer than supported version %d", version, currentSchemaVersion)
+	if version > len(migrations) {
+		return fmt.Errorf("stats schema version %d is newer than supported version %d", version, len(migrations))
 	}
 
-	migrations, err := migrationFiles()
-	if err != nil {
-		return err
-	}
-	if len(migrations) != currentSchemaVersion {
-		return fmt.Errorf("stats migrations count %d does not match current schema version %d", len(migrations), currentSchemaVersion)
-	}
-	for _, migration := range migrations {
-		if migration.version <= version {
+	for i, path := range migrations {
+		target := i + 1
+		if target <= version {
 			continue
 		}
-		sqlBytes, err := fs.ReadFile(migrationsFS, migration.path)
+		sqlBytes, err := fs.ReadFile(migrationsFS, path)
 		if err != nil {
-			return fmt.Errorf("read stats migration %q: %w", migration.path, err)
+			return fmt.Errorf("read stats migration %q: %w", path, err)
 		}
 		if err := execScript(ctx, db, string(sqlBytes)); err != nil {
-			return fmt.Errorf("apply stats migration %q: %w", migration.path, err)
+			return fmt.Errorf("apply stats migration %q: %w", path, err)
 		}
-		if _, err := db.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d;", migration.version)); err != nil {
-			return fmt.Errorf("set stats schema version %d: %w", migration.version, err)
+		if _, err := db.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d;", target)); err != nil {
+			return fmt.Errorf("set stats schema version %d: %w", target, err)
 		}
 	}
 	return nil
 }
 
-type migrationFile struct {
-	version int
-	path    string
-}
-
-func migrationFiles() ([]migrationFile, error) {
-	entries, err := fs.Glob(migrationsFS, "migrations/*.sql")
-	if err != nil {
-		return nil, err
-	}
-	res := make([]migrationFile, 0, len(entries))
-	for _, entry := range entries {
-		name := strings.TrimSuffix(filepath.Base(entry), ".sql")
-		versionText, _, ok := strings.Cut(name, "-")
-		if !ok {
-			return nil, fmt.Errorf("invalid stats migration filename %q", entry)
-		}
-		version, err := strconv.Atoi(versionText)
-		if err != nil || version <= 0 {
-			return nil, fmt.Errorf("invalid stats migration version %q", entry)
-		}
-		res = append(res, migrationFile{
-			version: version,
-			path:    entry,
-		})
-	}
-	slices.SortFunc(res, func(a migrationFile, b migrationFile) int {
-		return a.version - b.version
-	})
-	for i, migration := range res {
-		wantVersion := i + 1
-		if migration.version != wantVersion {
-			return nil, fmt.Errorf("missing stats migration %d", wantVersion)
-		}
-	}
-	return res, nil
-}
-
-func schemaVersion(ctx context.Context, db *sql.DB) (int, error) {
-	var version int
-	if err := db.QueryRowContext(ctx, `PRAGMA user_version;`).Scan(&version); err != nil {
-		return 0, fmt.Errorf("query stats schema version: %w", err)
-	}
-	return version, nil
-}
-
-func sqliteFileURI(path string) string {
-	return "file:" + filepath.ToSlash(path)
-}
-
-func sqliteURIWithPragma(uri string, pragma string) string {
-	sep := "?"
-	if strings.Contains(uri, "?") {
-		sep = "&"
-	}
-	return uri + sep + "_pragma=" + pragma
-}
+func sqliteFileURI(path string) string { return "file:" + filepath.ToSlash(path) }
 
 func execScript(ctx context.Context, db *sql.DB, script string) error {
 	for stmt := range strings.SplitSeq(script, ";") {

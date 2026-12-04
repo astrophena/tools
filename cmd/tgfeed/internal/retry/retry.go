@@ -13,8 +13,8 @@ import (
 	"time"
 )
 
-// Retryable reads a retry delay from a known feed source's error body.
-func Retryable(host string, body []byte) (time.Duration, bool) {
+// FromBody reads a retry delay from a known feed source's error body.
+func FromBody(host string, body []byte) (time.Duration, bool) {
 	if host != "tg.i-c-a.su" {
 		return 0, false
 	}
@@ -45,8 +45,9 @@ func Retryable(host string, body []byte) (time.Duration, bool) {
 	return 0, false
 }
 
-// RetryAfter parses an HTTP Retry-After value. A past date returns zero.
-func RetryAfter(header string) (time.Duration, bool) {
+// After parses an HTTP Retry-After value.
+// A past date returns zero.
+func After(header string) (time.Duration, bool) {
 	if delay, ok := delaySeconds(header); ok {
 		return delay, true
 	}

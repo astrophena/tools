@@ -29,8 +29,6 @@ func selectedIndex(p StatsProps) int {
 }
 
 func previousRun(p StatsProps) (stats.RunSummary, bool) {
-	// Health indicators always compare the latest two runs, even when the
-	// detailed explorer is pinned to an older run.
 	if len(p.Runs) < 2 {
 		return stats.RunSummary{}, false
 	}
@@ -44,49 +42,51 @@ func runContextLabel(p StatsProps) string {
 	return "Latest run"
 }
 
+func mapFeeds(feeds []stats.FeedStats, fn func(stats.FeedStats) feedDisplay) []feedDisplay {
+	items := make([]feedDisplay, len(feeds))
+	for i, f := range feeds {
+		items[i] = fn(f)
+	}
+	return items
+}
+
 func slowFeeds(run *stats.Run) []feedDisplay {
 	if run == nil {
 		return nil
 	}
-	items := make([]feedDisplay, 0, len(run.TopSlowestFeeds))
-	for _, feed := range run.TopSlowestFeeds {
-		items = append(items, feedDisplay{
-			Name:  feed.URL,
-			Note:  fmt.Sprintf("Status class: %d", feed.LastStatusClass),
-			Value: formatDuration(feed.FetchDuration),
-		})
-	}
-	return items
+	return mapFeeds(run.TopSlowestFeeds, func(f stats.FeedStats) feedDisplay {
+		return feedDisplay{
+			Name:  f.URL,
+			Note:  fmt.Sprintf("Status class: %d", f.LastStatusClass),
+			Value: formatDuration(f.FetchDuration),
+		}
+	})
 }
 
 func errorFeeds(run *stats.Run) []feedDisplay {
 	if run == nil {
 		return nil
 	}
-	items := make([]feedDisplay, 0, len(run.TopErrorFeeds))
-	for _, feed := range run.TopErrorFeeds {
-		items = append(items, feedDisplay{
-			Name:  feed.URL,
-			Note:  fmt.Sprintf("Failures: %d · Retries: %d", feed.Failures, feed.Retries),
-			Value: strconv.Itoa(feed.Failures),
-		})
-	}
-	return items
+	return mapFeeds(run.TopErrorFeeds, func(f stats.FeedStats) feedDisplay {
+		return feedDisplay{
+			Name:  f.URL,
+			Note:  fmt.Sprintf("Failures: %d · Retries: %d", f.Failures, f.Retries),
+			Value: strconv.Itoa(f.Failures),
+		}
+	})
 }
 
 func itemFeeds(run *stats.Run) []feedDisplay {
 	if run == nil {
 		return nil
 	}
-	items := make([]feedDisplay, 0, len(run.TopNewItemFeeds))
-	for _, feed := range run.TopNewItemFeeds {
-		items = append(items, feedDisplay{
-			Name:  feed.URL,
-			Note:  fmt.Sprintf("Retries: %d", feed.Retries),
-			Value: fmt.Sprintf("%d items", feed.ItemsEnqueued),
-		})
-	}
-	return items
+	return mapFeeds(run.TopNewItemFeeds, func(f stats.FeedStats) feedDisplay {
+		return feedDisplay{
+			Name:  f.URL,
+			Note:  fmt.Sprintf("Retries: %d", f.Retries),
+			Value: fmt.Sprintf("%d items", f.ItemsEnqueued),
+		}
+	})
 }
 
 func healthyFeeds(run stats.RunSummary) int { return run.SuccessFeeds + run.NotModifiedFeeds }
@@ -118,42 +118,44 @@ func health(runs []stats.RunSummary) (string, string, string) {
 	return "Failing", "failing", fmt.Sprintf("Healthy feeds: %d/%d (%.1f%%) · Failures: %d", healthy, run.TotalFeeds, rate, run.FailedFeeds)
 }
 
+func signedDelta(increased, betterHigher bool, magnitude string) (string, string) {
+	sign := "-"
+	if increased {
+		sign = "+"
+	}
+	tone := "bad"
+	if increased == betterHigher {
+		tone = "good"
+	}
+	return sign + magnitude + " vs prev run", tone
+}
+
 func delta(latest, previous float64, hasPrevious bool, betterHigher bool, precision int, unit string) (string, string) {
 	if !hasPrevious {
 		return "vs prev run: n/a", "neutral"
 	}
-	difference := latest - previous
-	if math.Abs(difference) < 0.0001 {
+	diff := latest - previous
+	if math.Abs(diff) < 0.0001 {
 		return "no change vs prev run", "neutral"
 	}
-	// Some metrics improve as they grow (health and delivery), while latency,
-	// failures, duration, and memory improve as they shrink.
-	tone := "bad"
-	if (difference > 0) == betterHigher {
-		tone = "good"
-	}
-	return fmt.Sprintf("%+.*f%s vs prev run", precision, difference, unit), tone
+	return signedDelta(diff > 0, betterHigher, fmt.Sprintf("%.*f%s", precision, math.Abs(diff), unit))
 }
 
 func memoryDelta(latest, previous uint64, hasPrevious bool) (string, string) {
 	if !hasPrevious {
 		return "vs prev run: n/a", "neutral"
 	}
-	if latest == previous {
+	increased := latest > previous
+	var diff uint64
+	if increased {
+		diff = latest - previous
+	} else {
+		diff = previous - latest
+	}
+	if diff < 1024 {
 		return "no change vs prev run", "neutral"
 	}
-	if latest > previous {
-		difference := latest - previous
-		if difference < 1024 {
-			return "no change vs prev run", "neutral"
-		}
-		return "+" + humanfmt.Bytes(difference) + " vs prev run", "bad"
-	}
-	difference := previous - latest
-	if difference < 1024 {
-		return "no change vs prev run", "neutral"
-	}
-	return "-" + humanfmt.Bytes(difference) + " vs prev run", "good"
+	return signedDelta(increased, false, humanfmt.Bytes(diff))
 }
 
 func durationDelta(latest, previous time.Duration, hasPrevious bool) (string, string) {
@@ -163,15 +165,15 @@ func durationDelta(latest, previous time.Duration, hasPrevious bool) (string, st
 	if latest == previous {
 		return "no change vs prev run", "neutral"
 	}
-	if latest > previous {
-		return "+" + formatDuration(latest-previous) + " vs prev run", "bad"
+	increased := latest > previous
+	diff := previous - latest
+	if increased {
+		diff = latest - previous
 	}
-	return "-" + formatDuration(previous-latest) + " vs prev run", "good"
+	return signedDelta(increased, false, formatDuration(diff))
 }
 
 func statsURL(startedAt int64, autoRefresh, details bool) string {
-	// Every stats interaction rebuilds its URL from the complete view state so
-	// pinning, auto-refresh, and expanded details survive fragment swaps.
 	query := url.Values{}
 	if startedAt != 0 {
 		query.Set("started_at_unix", strconv.FormatInt(startedAt, 10))

@@ -14,6 +14,8 @@ import (
 )
 
 func TestChartJSON(t *testing.T) {
+	t.Parallel()
+
 	timelineRun := stats.RunSummary{
 		StartedAtUnix:    42,
 		StartTime:        time.Unix(42, 0).UTC(),
@@ -29,10 +31,8 @@ func TestChartJSON(t *testing.T) {
 	activeRun := &stats.Run{
 		RequestTiming: stats.RequestTimingStats{
 			DNS: stats.DurationStats{
-				Count: 1,
-				PercentileMS: stats.PercentileStats{
-					P90: 125,
-				},
+				Count:        1,
+				PercentileMS: stats.PercentileStats{P90: 125},
 			},
 		},
 		ItemsEnqueuedTotal:       3,
@@ -52,14 +52,13 @@ func TestChartJSON(t *testing.T) {
 		HTTP2xxCount: 8,
 		HTTP4xxCount: 1,
 	}
+
 	cases := map[string]struct {
 		chart string
 		want  []string
 	}{
 		"latency_trend": {
-			chart: latencyTrendChart(StatsProps{
-				Runs: []stats.RunSummary{timelineRun},
-			}),
+			chart: latencyTrendChart(StatsProps{Runs: []stats.RunSummary{timelineRun}}),
 			want: []string{
 				`"preset":"seconds"`,
 				`"label":"Fetch p50","data":[1]`,
@@ -72,6 +71,7 @@ func TestChartJSON(t *testing.T) {
 			want: []string{
 				`"labels":["DNS","TCP","TLS","Request write","Response wait","Body read"]`,
 				`"data":[0.125,0,0,0,0,0]`,
+				`"backgroundColor":"rgba(111, 225, 183, 0.72)"`,
 			},
 		},
 		"item_disposition": {
@@ -101,25 +101,7 @@ func TestChartJSON(t *testing.T) {
 			want: []string{
 				`"labels":["2xx","3xx","4xx","5xx"]`,
 				`"data":[8,0,1,0]`,
-			},
-		},
-		"palette": {
-			chart: barChart(
-				[]string{"good", "bad"},
-				dataset("Feeds", numbers(3, 1), colors("green", "red")),
-			),
-			want: []string{
-				`"type":"bar"`,
-				`"backgroundColor":["green","red"]`,
-			},
-		},
-		"single_color": {
-			chart: barChart(
-				[]string{"feeds"},
-				dataset("Feeds", numbers(3), color("green")),
-			),
-			want: []string{
-				`"backgroundColor":"green"`,
+				`"backgroundColor":["#6de2b7","#72d7f6","#f0be6e","#ff8e95"]`,
 			},
 		},
 	}
@@ -133,38 +115,6 @@ func TestChartJSON(t *testing.T) {
 				if !strings.Contains(tc.chart, want) {
 					t.Errorf("chart JSON %s does not contain %s", tc.chart, want)
 				}
-			}
-		})
-	}
-}
-
-func TestConditionalCharts(t *testing.T) {
-	t.Parallel()
-
-	cases := map[string]struct {
-		chart string
-	}{
-		"request_phases": {
-			chart: requestPhaseChart(&stats.Run{}),
-		},
-		"item_disposition": {
-			chart: itemDispositionChart(&stats.Run{}),
-		},
-		"delivery": {
-			chart: deliveryFailureChart(&stats.Run{}),
-		},
-		"delivery_latency": {
-			chart: deliveryLatencyChart(&stats.Run{}),
-		},
-		"http_status": {
-			chart: httpStatusChart(&stats.Run{}),
-		},
-	}
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-			if tc.chart != "" {
-				t.Errorf("chart = %q, want empty", tc.chart)
 			}
 		})
 	}

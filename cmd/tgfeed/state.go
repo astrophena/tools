@@ -75,27 +75,20 @@ func (f *fetcher) parseConfig(ctx context.Context, config string) ([]*feed, erro
 	if err := intr.Init(ctx); err != nil {
 		return nil, err
 	}
-
 	if _, err := intr.LoadModule(ctx, interpreter.MainPkg, "config.star"); err != nil {
 		return nil, err
 	}
 
-	for _, feed := range feeds {
-		if _, err := url.Parse(feed.url); err != nil {
-			return nil, fmt.Errorf("invalid URL %q of feed %q", feed.url, feed.title)
-		}
-	}
-
 	seenURLs := make(map[string]struct{}, len(feeds))
-	for _, feed := range feeds {
-		if _, seen := seenURLs[feed.url]; seen {
-			return nil, fmt.Errorf("duplicate feed URL %q", feed.url)
+	for _, fd := range feeds {
+		if _, err := url.Parse(fd.url); err != nil {
+			return nil, fmt.Errorf("invalid URL %q of feed %q", fd.url, fd.title)
 		}
-		seenURLs[feed.url] = struct{}{}
-	}
-
-	for _, feed := range feeds {
-		if err := f.validateFeedFormat(feed); err != nil {
+		if _, seen := seenURLs[fd.url]; seen {
+			return nil, fmt.Errorf("duplicate feed URL %q", fd.url)
+		}
+		seenURLs[fd.url] = struct{}{}
+		if err := f.validateFeedFormat(fd); err != nil {
 			return nil, err
 		}
 	}
@@ -108,7 +101,7 @@ func (f *fetcher) validateFeedFormat(fd *feed) error {
 		return nil
 	}
 
-	update := format.Update{
+	u := format.Update{
 		Feed: format.Feed{
 			URL:    fd.url,
 			Title:  fd.title,
@@ -133,17 +126,15 @@ func (f *fetcher) validateFeedFormat(fd *feed) error {
 			},
 		},
 	}
-	items, _ := format.BuildFormatInput(update)
+	items, _ := format.BuildFormatInput(u)
 
 	value, err := format.CallStarlarkFormatter(fd.format, items, func(msg string) { f.slog.Info(msg) })
 	if err != nil {
 		return fmt.Errorf("format() for feed %q failed: %w", fd.url, err)
 	}
-
 	if _, err := format.ParseFormattedMessage(value); err != nil {
 		return fmt.Errorf("format() for feed %q returned invalid output: %w", fd.url, err)
 	}
-
 	return nil
 }
 
@@ -152,29 +143,20 @@ func (f *fetcher) loadState(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := f.loadConfig(ctx, snapshot.Config); err != nil {
+	feeds, err := f.parseConfig(ctx, snapshot.Config)
+	if err != nil {
 		return err
 	}
-
 	if snapshot.State == nil {
 		snapshot.State = map[string]*state.Feed{}
 	}
 
+	f.config = snapshot.Config
+	f.feeds = feeds
 	f.errorTemplate = snapshot.ErrorTemplate
 	f.stateMu.Lock()
 	f.state = snapshot.State
 	f.stateMu.Unlock()
-	return nil
-}
-
-func (f *fetcher) loadConfig(ctx context.Context, config string) error {
-	feeds, err := f.parseConfig(ctx, config)
-	if err != nil {
-		return err
-	}
-
-	f.config = config
-	f.feeds = feeds
 	return nil
 }
 
@@ -185,29 +167,41 @@ func (f *fetcher) feedState(url string) (*state.Feed, bool) {
 	if f.state == nil {
 		f.state = map[string]*state.Feed{}
 	}
-	fd, exists := f.state[url]
+	st, exists := f.state[url]
 	if !exists {
-		fd = state.NewFeed(time.Now())
-		f.state[url] = fd
+		st = state.NewFeed(time.Now())
+		f.state[url] = st
 	}
-	return fd, exists
+	return st, exists
 }
 
-func (f *fetcher) getFeedState(url string) (*state.Feed, bool) {
+func (f *fetcher) existingFeedState(url string) (*state.Feed, bool) {
+	f.stateMu.RLock()
+	defer f.stateMu.RUnlock()
+	st, ok := f.state[url]
+	return st, ok
+}
+
+func (f *fetcher) feedStateCopy(url string) (*state.Feed, bool) {
 	f.stateMu.RLock()
 	defer f.stateMu.RUnlock()
 
-	fd, ok := f.state[url]
+	st, ok := f.state[url]
 	if !ok {
 		return nil, false
 	}
-	return fd.Clone(), true
+	return st.Clone(), true
 }
 
 func (f *fetcher) feedStateSnapshot() map[string]*state.Feed {
 	f.stateMu.RLock()
 	defer f.stateMu.RUnlock()
-	return cloneFeedStateMap(f.state)
+
+	out := make(map[string]*state.Feed, len(f.state))
+	for k, v := range f.state {
+		out[k] = v.Clone()
+	}
+	return out
 }
 
 func (f *fetcher) saveFeedState(ctx context.Context) error {
@@ -218,21 +212,13 @@ func (f *fetcher) markFeedItemsSeen(url string, keys []string, now time.Time) {
 	f.stateMu.Lock()
 	defer f.stateMu.Unlock()
 
-	fd, ok := f.state[url]
+	st, ok := f.state[url]
 	if !ok {
 		return
 	}
 	for _, key := range keys {
-		fd.CommitPending(key, now)
+		st.CommitPending(key, now)
 	}
-}
-
-func cloneFeedStateMap(input map[string]*state.Feed) map[string]*state.Feed {
-	out := make(map[string]*state.Feed, len(input))
-	for k, v := range input {
-		out[k] = v.Clone()
-	}
-	return out
 }
 
 func (f *fetcher) pruneFeedState(keep map[string]struct{}) {
@@ -246,8 +232,10 @@ func (f *fetcher) pruneFeedState(keep map[string]struct{}) {
 	}
 }
 
+func (f *fetcher) runLockPath() string { return filepath.Join(f.stateDir, ".run.lock") }
+
 func (f *fetcher) acquireRunLock() error {
-	lockPath := filepath.Join(f.stateDir, ".run.lock")
+	lockPath := f.runLockPath()
 	lock, err := filelock.Acquire(lockPath)
 	if err != nil {
 		if errors.Is(err, filelock.ErrLocked) {
@@ -265,6 +253,4 @@ func (f *fetcher) releaseRunLock() error {
 	return err
 }
 
-func (f *fetcher) isRunLocked() bool {
-	return filelock.IsLocked(filepath.Join(f.stateDir, ".run.lock"))
-}
+func (f *fetcher) isRunLocked() bool { return filelock.IsLocked(f.runLockPath()) }

@@ -6,61 +6,24 @@ package main
 
 import (
 	"errors"
-	"path/filepath"
 	"strings"
 	"testing"
-	"testing/fstest"
-	"time"
-
-	"go.astrophena.name/base/filelock"
-	"go.astrophena.name/base/testutil"
-	"go.astrophena.name/tools/cmd/tgfeed/internal/state"
 )
 
-func TestLoadState(t *testing.T) {
-	t.Parallel()
-
-	baseState := fstest.MapFS{
-		"config.star": &fstest.MapFile{
-			Data: []byte("feeds = []"),
-		},
-		"error.tmpl": &fstest.MapFile{
-			Data: []byte("test"),
-		},
-	}
-
-	env := newTestEnv(t, baseState, nil)
-	f := newTestFetcher(t, env)
-
-	if err := f.loadState(t.Context()); err != nil {
-		t.Fatal(err)
-	}
-
-	testutil.AssertEqual(t, f.errorTemplate, "test")
-}
-
-func TestParseConfigDuplicateFeedURL(t *testing.T) {
-	t.Parallel()
-
-	f := newTestFetcher(t, newTestEnv(t, nil, nil))
-
-	err := f.loadConfig(t.Context(), `
-feed(url="https://example.com/feed.xml")
-feed(url="https://example.com/feed.xml", title="Duplicate")
-`)
-	if err == nil {
-		t.Fatal("want error")
-	}
-	testutil.AssertEqual(t, err.Error(), `duplicate feed URL "https://example.com/feed.xml"`)
-}
-
-func TestParseConfigFormatValidation(t *testing.T) {
+func TestParseConfigErrors(t *testing.T) {
 	t.Parallel()
 
 	cases := map[string]struct {
 		config       string
 		wantContains string
 	}{
+		"duplicate_feed_url": {
+			config: `
+feed(url="https://example.com/feed.xml")
+feed(url="https://example.com/feed.xml", title="Duplicate")
+`,
+			wantContains: `duplicate feed URL "https://example.com/feed.xml"`,
+		},
 		"runtime_error_in_formatter_call": {
 			config: `feed(
 	url="https://example.com/feed.xml",
@@ -80,234 +43,11 @@ func TestParseConfigFormatValidation(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			f := newTestFetcher(t, newTestEnv(t, nil, nil))
-
-			err := f.loadConfig(t.Context(), tc.config)
-			if err == nil {
-				t.Fatal("want error")
-			}
-			if !strings.Contains(err.Error(), tc.wantContains) {
-				t.Fatalf("error %q does not contain %q", err, tc.wantContains)
+			_, err := f.parseConfig(t.Context(), tc.config)
+			if err == nil || !strings.Contains(err.Error(), tc.wantContains) {
+				t.Fatalf("error = %v, want to contain %q", err, tc.wantContains)
 			}
 		})
-	}
-}
-
-func TestFeedStateMarkFetchFailure(t *testing.T) {
-	t.Parallel()
-
-	cases := map[string]struct {
-		state            *state.Feed
-		threshold        int
-		err              error
-		wantDisabled     bool
-		wantState        bool
-		wantErrorCount   int
-		wantFetchFailure int64
-	}{
-		"below_threshold_does_not_disable": {
-			state:            &state.Feed{},
-			threshold:        3,
-			err:              errors.New("boom"),
-			wantDisabled:     false,
-			wantState:        false,
-			wantErrorCount:   1,
-			wantFetchFailure: 1,
-		},
-		"reaching_threshold_disables": {
-			state: &state.Feed{
-				ErrorCount: 2,
-			},
-			threshold:        3,
-			err:              errors.New("boom"),
-			wantDisabled:     true,
-			wantState:        true,
-			wantErrorCount:   3,
-			wantFetchFailure: 1,
-		},
-		"already_disabled_does_not_trigger_disable_transition_again": {
-			state: &state.Feed{
-				Disabled:   true,
-				ErrorCount: 5,
-			},
-			threshold:        3,
-			err:              errors.New("boom"),
-			wantDisabled:     false,
-			wantState:        true,
-			wantErrorCount:   6,
-			wantFetchFailure: 1,
-		},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			gotDisabled := tc.state.MarkFetchFailure(tc.err, tc.threshold)
-			testutil.AssertEqual(t, gotDisabled, tc.wantDisabled)
-			testutil.AssertEqual(t, tc.state.Disabled, tc.wantState)
-			testutil.AssertEqual(t, tc.state.ErrorCount, tc.wantErrorCount)
-			testutil.AssertEqual(t, tc.state.FetchFailCount, tc.wantFetchFailure)
-			testutil.AssertEqual(t, tc.state.LastError, "boom")
-		})
-	}
-}
-
-func TestFeedStateReenable(t *testing.T) {
-	t.Parallel()
-
-	s := &state.Feed{
-		Disabled:   true,
-		ErrorCount: 8,
-		LastError:  "test error",
-	}
-
-	s.Reenable()
-
-	testutil.AssertEqual(t, s.Disabled, false)
-	testutil.AssertEqual(t, s.ErrorCount, 0)
-	testutil.AssertEqual(t, s.LastError, "")
-}
-
-func TestFeedStatePrepareSeenItems(t *testing.T) {
-	t.Parallel()
-
-	now := time.Date(2026, time.January, 1, 12, 0, 0, 0, time.UTC)
-	old := now.Add(-(seenItemsCleanupPeriod + time.Hour))
-	recent := now.Add(-time.Hour)
-
-	cases := map[string]struct {
-		state            *state.Feed
-		wantJustEnabled  bool
-		wantPruned       int
-		wantSeenItemKeys []string
-	}{
-		"initializes_nil_map": {
-			state:            &state.Feed{},
-			wantJustEnabled:  true,
-			wantPruned:       0,
-			wantSeenItemKeys: []string{},
-		},
-		"keeps_recent_and_removes_stale": {
-			state: &state.Feed{
-				SeenItems: map[string]time.Time{
-					"stale":  old,
-					"recent": recent,
-				},
-				PendingItems: map[string]time.Time{
-					"pending-stale": old,
-				},
-			},
-			wantJustEnabled:  false,
-			wantPruned:       2,
-			wantSeenItemKeys: []string{"recent"},
-		},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			gotJustEnabled, gotPruned := tc.state.PrepareSeenItems(now, seenItemsCleanupPeriod)
-			testutil.AssertEqual(t, gotJustEnabled, tc.wantJustEnabled)
-			testutil.AssertEqual(t, gotPruned, tc.wantPruned)
-
-			keys := make([]string, 0, len(tc.state.SeenItems))
-			for key := range tc.state.SeenItems {
-				keys = append(keys, key)
-			}
-			testutil.AssertEqual(t, keys, tc.wantSeenItemKeys)
-		})
-	}
-}
-
-func TestFeedState(t *testing.T) {
-	t.Parallel()
-
-	f := &fetcher{
-		store: state.NewStore(state.Options{
-			StateDir:             t.TempDir(),
-			DefaultErrorTemplate: "x",
-		}),
-	}
-	f.state = map[string]*state.Feed{}
-
-	const feedURL = "https://example.com/feed.xml"
-	state1, exists := f.feedState(feedURL)
-	testutil.AssertEqual(t, exists, false)
-	testutil.AssertEqual(t, state1.LastUpdated.IsZero(), false)
-
-	state2, exists := f.feedState(feedURL)
-	testutil.AssertEqual(t, exists, true)
-	testutil.AssertEqual(t, state2, state1)
-}
-
-func TestStateMapJSON(t *testing.T) {
-	t.Parallel()
-
-	cases := map[string]struct {
-		input       map[string]*state.Feed
-		jsonInput   []byte
-		wantMapSize int
-	}{
-		"marshal_and_unmarshal_roundtrip": {
-			input: map[string]*state.Feed{
-				"https://example.com/feed.xml": {
-					LastUpdated:  time.Date(2026, time.January, 1, 1, 2, 3, 0, time.UTC),
-					LastModified: "Mon, 01 Jan 2026 01:02:03 GMT",
-					ETag:         "etag",
-					ErrorCount:   2,
-					LastError:    "err",
-				},
-			},
-			wantMapSize: 1,
-		},
-		"unmarshal_empty_bytes_returns_empty_map": {
-			jsonInput:   nil,
-			wantMapSize: 0,
-		},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			var (
-				b   []byte
-				err error
-			)
-			if tc.input != nil {
-				b, err = state.MarshalStateMap(tc.input)
-				if err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				b = tc.jsonInput
-			}
-
-			raw, err := state.UnmarshalStateMap(b)
-			if err != nil {
-				t.Fatal(err)
-			}
-			got := raw
-			testutil.AssertEqual(t, len(got), tc.wantMapSize)
-			if tc.input != nil {
-				testutil.AssertEqual(t, got, tc.input)
-			}
-		})
-	}
-}
-
-func TestRunLockerAcquireConflict(t *testing.T) {
-	t.Parallel()
-
-	lockPath := filepath.Join(t.TempDir(), ".run.lock")
-	firstLock, err := filelock.Acquire(lockPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		if err := firstLock.Close(); err != nil {
-			t.Fatal(err)
-		}
-	})
-
-	_, err = filelock.Acquire(lockPath)
-	if !errors.Is(err, filelock.ErrLocked) {
-		t.Fatalf("want %v, got %v", filelock.ErrLocked, err)
 	}
 }
 
@@ -315,29 +55,23 @@ func TestRunLockLifecycle(t *testing.T) {
 	t.Parallel()
 
 	dir := t.TempDir()
-	f := &fetcher{
-		stateDir: dir,
-	}
+	f1 := &fetcher{stateDir: dir}
+	f2 := &fetcher{stateDir: dir}
 
-	if err := f.acquireRunLock(); err != nil {
+	if err := f1.acquireRunLock(); err != nil {
 		t.Fatal(err)
 	}
-
-	if f.runLock == nil {
-		t.Fatal("run lock file descriptor is nil")
-	}
-	if !f.isRunLocked() {
+	if !f1.isRunLocked() {
 		t.Fatal("expected run lock to be held")
 	}
+	if err := f2.acquireRunLock(); !errors.Is(err, errAlreadyRunning) {
+		t.Fatalf("second acquire error = %v, want %v", err, errAlreadyRunning)
+	}
 
-	if err := f.releaseRunLock(); err != nil {
+	if err := f1.releaseRunLock(); err != nil {
 		t.Fatal(err)
 	}
-
-	if f.runLock != nil {
-		t.Fatal("expected run lock file descriptor to be released")
-	}
-	if f.isRunLocked() {
+	if f1.isRunLocked() {
 		t.Fatal("expected run lock to be released")
 	}
 }

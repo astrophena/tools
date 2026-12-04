@@ -12,6 +12,8 @@ import (
 	"time"
 )
 
+const idleCheckInterval = 30 * time.Second
+
 // tracker cancels the admin server after a period without requests.
 type tracker struct {
 	lastActivity atomic.Int64
@@ -19,12 +21,12 @@ type tracker struct {
 	cancel       context.CancelFunc
 }
 
-func newTracker(cancel context.CancelFunc, isSocketActivated func() bool) *tracker {
+func newTracker(cancel context.CancelFunc) *tracker {
 	if !isSocketActivated() {
 		return nil
 	}
 	exitIdleTime, err := time.ParseDuration(os.Getenv("EXIT_IDLE_TIME"))
-	if err != nil || exitIdleTime == 0 {
+	if err != nil || exitIdleTime <= 0 {
 		return nil
 	}
 	t := &tracker{
@@ -51,10 +53,8 @@ func (t *tracker) handler(next http.Handler) http.Handler {
 	})
 }
 
-func (t *tracker) run(ctx context.Context) { go t.runActivityMonitor(ctx, 30*time.Second) }
-
-func (t *tracker) runActivityMonitor(ctx context.Context, tickDuration time.Duration) {
-	ticker := time.NewTicker(tickDuration)
+func (t *tracker) run(ctx context.Context) {
+	ticker := time.NewTicker(idleCheckInterval)
 	defer ticker.Stop()
 
 	for {

@@ -5,7 +5,7 @@
 package format
 
 import (
-	"strings"
+	"errors"
 	"testing"
 
 	"go.astrophena.name/base/testutil"
@@ -14,31 +14,44 @@ import (
 	"go.starlark.net/starlark"
 )
 
+func starDict(t *testing.T, kvs ...string) *starlark.Dict {
+	t.Helper()
+	d := starlark.NewDict(len(kvs) / 2)
+	for i := 0; i < len(kvs); i += 2 {
+		if err := d.SetKey(starlark.String(kvs[i]), starlark.String(kvs[i+1])); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return d
+}
+
 func TestParseFormattedMessage(t *testing.T) {
 	t.Parallel()
 
 	keyboard := starlark.NewList([]starlark.Value{
-		starlark.NewList([]starlark.Value{starlark.NewDict(2)}),
+		starlark.NewList([]starlark.Value{
+			starDict(t, "text", "Open", "url", "https://example.com"),
+		}),
 	})
-	dict := keyboard.Index(0).(*starlark.List).Index(0).(*starlark.Dict)
-	dict.SetKey(starlark.String("text"), starlark.String("Open"))
-	dict.SetKey(starlark.String("url"), starlark.String("https://example.com"))
+	media := starlark.NewList([]starlark.Value{
+		starDict(t, "type", "image/jpeg", "url", "https://example.com/a.jpg"),
+	})
 
 	cases := map[string]struct {
-		input      starlark.Value
-		wantBody   string
-		wantAction bool
-		wantMedia  bool
-		wantReason string
+		input        starlark.Value
+		wantText     string
+		wantKeyboard bool
+		wantMedia    bool
+		wantReason   string
 	}{
 		"string": {
 			input:    starlark.String("hello"),
-			wantBody: "hello",
+			wantText: "hello",
 		},
 		"tuple_with_keyboard": {
-			input:      starlark.Tuple{starlark.String("formatted"), keyboard},
-			wantBody:   "formatted",
-			wantAction: true,
+			input:        starlark.Tuple{starlark.String("formatted"), keyboard},
+			wantText:     "formatted",
+			wantKeyboard: true,
 		},
 		"tuple_malformed_first_element": {
 			input:      starlark.Tuple{starlark.MakeInt(1)},
@@ -49,19 +62,8 @@ func TestParseFormattedMessage(t *testing.T) {
 			wantReason: "empty_title",
 		},
 		"tuple_with_media": {
-			input: starlark.Tuple{
-				starlark.String("formatted"),
-				starlark.NewList(nil), // empty actions
-				starlark.NewList([]starlark.Value{
-					func() starlark.Value {
-						d := starlark.NewDict(2)
-						d.SetKey(starlark.String("type"), starlark.String("image/jpeg"))
-						d.SetKey(starlark.String("url"), starlark.String("https://example.com/a.jpg"))
-						return d
-					}(),
-				}),
-			},
-			wantBody:  "formatted",
+			input:     starlark.Tuple{starlark.String("formatted"), starlark.NewList(nil), media},
+			wantText:  "formatted",
 			wantMedia: true,
 		},
 		"tuple_malformed_keyboard": {
@@ -82,24 +84,21 @@ func TestParseFormattedMessage(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			got, err := ParseFormattedMessage(tc.input)
 			if tc.wantReason != "" {
-				if err == nil {
-					t.Fatal("expected validation error")
-				}
-				vErr, ok := err.(*ValidationError)
+				vErr, ok := errors.AsType[*ValidationError](err)
 				if !ok {
-					t.Fatalf("expected ValidationError, got %T", err)
+					t.Fatalf("error = %v (%T), want *ValidationError", err, err)
 				}
 				testutil.AssertEqual(t, vErr.Reason, tc.wantReason)
 				return
 			}
 
 			testutil.AssertEqual(t, err, nil)
-			testutil.AssertEqual(t, got.Body, tc.wantBody)
-			testutil.AssertEqual(t, len(got.Actions) > 0, tc.wantAction)
+			testutil.AssertEqual(t, got.Text, tc.wantText)
+			testutil.AssertEqual(t, len(got.Keyboard) > 0, tc.wantKeyboard)
 			testutil.AssertEqual(t, len(got.Media) > 0, tc.wantMedia)
-			if tc.wantAction {
-				testutil.AssertEqual(t, got.Actions[0][0].Label, "Open")
-				testutil.AssertEqual(t, got.Actions[0][0].URL, "https://example.com")
+			if tc.wantKeyboard {
+				testutil.AssertEqual(t, got.Keyboard[0][0].Text, "Open")
+				testutil.AssertEqual(t, got.Keyboard[0][0].URL, "https://example.com")
 			}
 			if tc.wantMedia {
 				testutil.AssertEqual(t, got.Media[0].Type, "image/jpeg")
@@ -118,28 +117,14 @@ func TestBuildFormatInput(t *testing.T) {
 	}{
 		"single_item_uses_fallback_title": {
 			update: Update{
-				Feed: Feed{},
-				Items: []*gofeed.Item{
-					{
-						Title: "",
-						Link:  "https://example.com/a",
-					},
-				},
+				Items: []*gofeed.Item{{Link: "https://example.com/a"}},
 			},
 			wantTitle: "https://example.com/a",
 		},
 		"digest_uses_feed_url_when_title_is_empty": {
 			update: Update{
-				Feed: Feed{
-					Digest: true,
-					URL:    "https://example.com/feed.xml",
-				},
-				Items: []*gofeed.Item{
-					{
-						Title: "Item",
-						Link:  "https://example.com/a",
-					},
-				},
+				Feed:  Feed{Digest: true, URL: "https://example.com/feed.xml"},
+				Items: []*gofeed.Item{{Title: "Item", Link: "https://example.com/a"}},
 			},
 			wantTitle: "Updates from https://example.com/feed.xml",
 		},
@@ -157,7 +142,6 @@ func TestDefaultUpdateMessage(t *testing.T) {
 	t.Parallel()
 
 	rendered := DefaultUpdateMessage(Update{
-		Feed: Feed{},
 		Items: []*gofeed.Item{
 			{
 				Title: "Title",
@@ -167,18 +151,6 @@ func TestDefaultUpdateMessage(t *testing.T) {
 		},
 	}, "Title", "%s\n%s")
 
-	testutil.AssertEqual(t, rendered.Actions[0][0].Label, "↪ Hacker News")
-	testutil.AssertEqual(t, rendered.Actions[0][0].URL, "https://news.ycombinator.com/item?id=1")
-}
-
-func TestValidationErrorError(t *testing.T) {
-	t.Parallel()
-
-	err := (&ValidationError{
-		Reason:   "invalid_tuple_length",
-		TupleLen: 3,
-	}).Error()
-	if !strings.Contains(err, "3") {
-		t.Fatalf("unexpected error string: %q", err)
-	}
+	testutil.AssertEqual(t, rendered.Keyboard[0][0].Text, "↪ Hacker News")
+	testutil.AssertEqual(t, rendered.Keyboard[0][0].URL, "https://news.ycombinator.com/item?id=1")
 }

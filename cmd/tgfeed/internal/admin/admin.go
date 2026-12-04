@@ -31,67 +31,63 @@ var (
 	errInvalidConfig = errors.New("invalid config")
 )
 
-// Store reads and writes the persisted resources exposed by the admin API.
-type Store interface {
-	// LoadConfig loads tgfeed Starlark configuration.
-	LoadConfig(ctx context.Context) (string, error)
-	// LoadState loads persisted feed runtime state.
-	LoadState(ctx context.Context) (map[string]*state.Feed, error)
-	// LoadErrorTemplate loads the current error template.
-	LoadErrorTemplate(ctx context.Context) (string, error)
-	// SaveConfig persists tgfeed Starlark configuration.
-	SaveConfig(ctx context.Context, config string) error
-	// SaveStateJSON persists pre-encoded feed runtime state.
-	SaveStateJSON(ctx context.Context, content []byte) error
-	// SaveErrorTemplate persists the error template.
-	SaveErrorTemplate(ctx context.Context, content string) error
-}
-
-// Config configures the tgfeed admin HTTP API.
+// Config configures the tgfeed admin HTTP server.
 type Config struct {
-	// Addr is the network address passed to [web.Server].
-	Addr string
-	// StateDir is tgfeed's local state directory.
-	StateDir string
-	// Store reads and writes tgfeed persisted state.
-	Store Store
-	// ValidateConfig validates a Starlark config before persisting it.
+	Addr           string
+	Store          *state.Store
+	StatsStore     *stats.Store
 	ValidateConfig func(ctx context.Context, content string) error
-	// IsRunLocked reports whether tgfeed run lock is currently held.
-	IsRunLocked func() bool
-	// StatsStore reads persisted tgfeed run stats.
-	StatsStore *stats.Store
-	// StaticHashName returns a cache-busting static asset name. It defaults to
-	// [web.StaticHashName].
+	IsRunLocked    func() bool
+	// StaticHashName defaults to [web.StaticHashName].
 	StaticHashName func(context.Context, string) string
 }
 
-// Handler returns an HTTP handler serving the tgfeed admin API.
+// Handler returns an HTTP handler serving the tgfeed admin UI and API.
 func Handler(cfg Config) (*http.ServeMux, error) {
-	cfg, err := normalizeConfig(cfg)
-	if err != nil {
-		return nil, err
+	if cfg.Store == nil {
+		return nil, errors.New("admin: store must not be nil")
 	}
-	api := newAPI(cfg)
-	ui := newUI(api, cfg.StaticHashName)
+	if cfg.StatsStore == nil {
+		return nil, errors.New("admin: stats store must not be nil")
+	}
+	if cfg.ValidateConfig == nil {
+		cfg.ValidateConfig = func(context.Context, string) error { return nil }
+	}
+	if cfg.IsRunLocked == nil {
+		cfg.IsRunLocked = func() bool { return false }
+	}
+	if cfg.StaticHashName == nil {
+		cfg.StaticHashName = web.StaticHashName
+	}
+
+	a := &api{
+		store:          cfg.Store,
+		validateConfig: cfg.ValidateConfig,
+		isRunLocked:    cfg.IsRunLocked,
+		statsStore:     cfg.StatsStore,
+	}
+	u := &ui{
+		api:            a,
+		staticHashName: cfg.StaticHashName,
+	}
 
 	mux := http.NewServeMux()
 
-	mux.HandleFunc("GET /{$}", ui.handleStats)
-	mux.HandleFunc("GET /stats", ui.handleStats)
-	mux.HandleFunc("GET /config", ui.handleConfiguration)
-	mux.HandleFunc("POST /config", ui.handleSaveAll)
-	mux.HandleFunc("POST /config/config", ui.handleSaveConfig)
-	mux.HandleFunc("POST /config/error-template", ui.handleSaveErrorTemplate)
+	mux.HandleFunc("GET /{$}", u.handleStats)
+	mux.HandleFunc("GET /stats", u.handleStats)
+	mux.HandleFunc("GET /config", u.handleConfiguration)
+	mux.HandleFunc("POST /config", u.handleSaveAll)
+	mux.HandleFunc("POST /config/config", u.handleSaveConfig)
+	mux.HandleFunc("POST /config/error-template", u.handleSaveErrorTemplate)
 
-	mux.HandleFunc("GET /api/config", api.handleGetConfig)
-	mux.HandleFunc("PUT /api/config", api.handlePutConfig)
-	mux.HandleFunc("GET /api/state", api.handleGetState)
-	mux.HandleFunc("PUT /api/state", api.handlePutState)
-	mux.HandleFunc("GET /api/error-template", api.handleGetErrorTemplate)
-	mux.HandleFunc("PUT /api/error-template", api.handlePutErrorTemplate)
-	mux.HandleFunc("GET /api/stats", api.handleGetStats)
-	mux.HandleFunc("GET /api/stats/run", api.handleGetStatsRun)
+	mux.HandleFunc("GET /api/config", a.handleGetConfig)
+	mux.HandleFunc("PUT /api/config", a.handlePutConfig)
+	mux.HandleFunc("GET /api/state", a.handleGetState)
+	mux.HandleFunc("PUT /api/state", a.handlePutState)
+	mux.HandleFunc("GET /api/error-template", a.handleGetErrorTemplate)
+	mux.HandleFunc("PUT /api/error-template", a.handlePutErrorTemplate)
+	mux.HandleFunc("GET /api/stats", a.handleGetStats)
+	mux.HandleFunc("GET /api/stats/run", a.handleGetStatsRun)
 
 	dbg := web.Debugger(mux)
 	dbg.Link("/api/config", "Config")
@@ -106,7 +102,7 @@ func Handler(cfg Config) (*http.ServeMux, error) {
 //go:embed static/*
 var staticFS embed.FS
 
-// Run starts the tgfeed admin HTTP API.
+// Run starts the tgfeed admin HTTP server.
 func Run(ctx context.Context, cfg Config) error {
 	mux, err := Handler(cfg)
 	if err != nil {
@@ -138,50 +134,19 @@ func Run(ctx context.Context, cfg Config) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	if idleTracker := newTracker(cancel, isSocketActivated); idleTracker != nil {
-		idleTracker.run(ctx)
+	if idleTracker := newTracker(cancel); idleTracker != nil {
+		go idleTracker.run(ctx)
 		srv.Middleware = append(srv.Middleware, idleTracker.handler)
 	}
 
 	return srv.ListenAndServe(ctx)
 }
 
-func normalizeConfig(cfg Config) (Config, error) {
-	if cfg.Store == nil {
-		return Config{}, errors.New("admin: store must not be nil")
-	}
-	if cfg.ValidateConfig == nil {
-		cfg.ValidateConfig = func(context.Context, string) error { return nil }
-	}
-	if cfg.IsRunLocked == nil {
-		cfg.IsRunLocked = func() bool { return false }
-	}
-	if cfg.StatsStore == nil {
-		cfg.StatsStore = stats.OpenReader(cfg.StateDir)
-		if err := cfg.StatsStore.Bootstrap(context.Background()); err != nil {
-			return Config{}, err
-		}
-	}
-	if cfg.StaticHashName == nil {
-		cfg.StaticHashName = web.StaticHashName
-	}
-	return cfg, nil
-}
-
 type api struct {
-	store            Store
-	validateConfigFn func(context.Context, string) error
-	isRunLocked      func() bool
-	statsStore       *stats.Store
-}
-
-func newAPI(cfg Config) *api {
-	return &api{
-		store:            cfg.Store,
-		validateConfigFn: cfg.ValidateConfig,
-		isRunLocked:      cfg.IsRunLocked,
-		statsStore:       cfg.StatsStore,
-	}
+	store          *state.Store
+	validateConfig func(context.Context, string) error
+	isRunLocked    func() bool
+	statsStore     *stats.Store
 }
 
 func (a *api) handleGetConfig(w http.ResponseWriter, r *http.Request) {
@@ -206,8 +171,7 @@ func (a *api) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		web.RespondJSONError(w, r, err)
 		return
 	}
-
-	writeNoContent(w)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (a *api) handleGetState(w http.ResponseWriter, r *http.Request) {
@@ -226,26 +190,23 @@ func (a *api) handleGetState(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) handlePutState(w http.ResponseWriter, r *http.Request) {
-	if !a.guardRunUnlocked(w, r) {
+	if a.isRunLocked() {
+		web.RespondJSONError(w, r, fmt.Errorf("%w: cannot modify state: run is in progress", errConflict))
 		return
 	}
-
 	content, ok := readBody(w, r)
 	if !ok {
 		return
 	}
-
 	if err := validateState(content); err != nil {
 		web.RespondJSONError(w, r, err)
 		return
 	}
-
 	if err := a.store.SaveStateJSON(r.Context(), content); err != nil {
 		web.RespondJSONError(w, r, fmt.Errorf("failed to write state: %v", err))
 		return
 	}
-
-	writeNoContent(w)
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (a *api) handleGetErrorTemplate(w http.ResponseWriter, r *http.Request) {
@@ -263,22 +224,11 @@ func (a *api) handlePutErrorTemplate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-
 	if err := a.saveErrorTemplate(r.Context(), string(content)); err != nil {
 		web.RespondJSONError(w, r, err)
 		return
 	}
-
-	writeNoContent(w)
-}
-
-func (a *api) guardRunUnlocked(w http.ResponseWriter, r *http.Request) bool {
-	if !a.isRunLocked() {
-		return true
-	}
-
-	web.RespondJSONError(w, r, fmt.Errorf("%w: cannot modify state: run is in progress", errConflict))
-	return false
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
@@ -290,17 +240,11 @@ func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 	return content, true
 }
 
-func writeNoContent(w http.ResponseWriter) {
-	w.WriteHeader(http.StatusNoContent)
-}
-
 func (a *api) saveConfig(ctx context.Context, content string) error {
-	// Both the JSON API and SSR forms use this mutation path so locking and
-	// validation cannot drift between the two transports.
 	if a.isRunLocked() {
 		return fmt.Errorf("%w: cannot modify config: run is in progress", errConflict)
 	}
-	if err := a.validateConfigFn(ctx, content); err != nil {
+	if err := a.validateConfig(ctx, content); err != nil {
 		return fmt.Errorf("%w: %v", errInvalidConfig, err)
 	}
 	if err := a.store.SaveConfig(ctx, content); err != nil {
@@ -310,8 +254,6 @@ func (a *api) saveConfig(ctx context.Context, content string) error {
 }
 
 func (a *api) saveErrorTemplate(ctx context.Context, content string) error {
-	// Keep the run-lock check beside persistence for the same reason as config:
-	// callers should not need to remember a separate guard.
 	if a.isRunLocked() {
 		return fmt.Errorf("%w: cannot modify error template: run is in progress", errConflict)
 	}
@@ -335,17 +277,12 @@ func validateState(content []byte) error {
 }
 
 func (a *api) handleGetStats(w http.ResponseWriter, r *http.Request) {
-	if a.statsStore == nil {
-		web.RespondJSONError(w, r, errors.New("stats store is not configured"))
-		return
-	}
-
 	limit, err := queryInt(r, "limit", 100)
 	if err != nil {
 		web.RespondJSONError(w, r, err)
 		return
 	}
-	beforeStartedAt, err := queryInt64Optional(r, "before_started_at")
+	beforeStartedAt, err := queryInt64(r, "before_started_at", false)
 	if err != nil {
 		web.RespondJSONError(w, r, err)
 		return
@@ -378,25 +315,23 @@ func (a *api) handleGetStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	if err := json.NewEncoder(w).Encode(response); err != nil {
+	body, err := json.Marshal(response)
+	if err != nil {
 		web.RespondJSONError(w, r, fmt.Errorf("encoding stats response: %w", err))
+		return
 	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Write(body)
 }
 
 func (a *api) handleGetStatsRun(w http.ResponseWriter, r *http.Request) {
-	if a.statsStore == nil {
-		web.RespondJSONError(w, r, errors.New("stats store is not configured"))
-		return
-	}
-
-	startedAt, err := queryInt64Required(r, "started_at_unix")
+	startedAt, err := queryInt64(r, "started_at_unix", true)
 	if err != nil {
 		web.RespondJSONError(w, r, err)
 		return
 	}
 
-	response, err := a.statsStore.GetRunByStartedAt(r.Context(), startedAt)
+	response, err := a.statsStore.RunJSON(r.Context(), *startedAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, fs.ErrNotExist) {
 			http.Error(w, "No stats available.", http.StatusNotFound)
@@ -407,9 +342,7 @@ func (a *api) handleGetStatsRun(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	if _, err := w.Write(response); err != nil {
-		web.RespondJSONError(w, r, fmt.Errorf("writing stats run response: %w", err))
-	}
+	w.Write(response)
 }
 
 func queryInt(r *http.Request, key string, fallback int) (int, error) {
@@ -427,21 +360,12 @@ func queryInt(r *http.Request, key string, fallback int) (int, error) {
 	return result, nil
 }
 
-func queryInt64Required(r *http.Request, key string) (int64, error) {
+func queryInt64(r *http.Request, key string, required bool) (*int64, error) {
 	value := r.URL.Query().Get(key)
 	if value == "" {
-		return 0, fmt.Errorf("%w: missing %q query parameter", web.ErrBadRequest, key)
-	}
-	result, err := strconv.ParseInt(value, 10, 64)
-	if err != nil {
-		return 0, fmt.Errorf("%w: invalid %q query parameter", web.ErrBadRequest, key)
-	}
-	return result, nil
-}
-
-func queryInt64Optional(r *http.Request, key string) (*int64, error) {
-	value := r.URL.Query().Get(key)
-	if value == "" {
+		if required {
+			return nil, fmt.Errorf("%w: missing %q query parameter", web.ErrBadRequest, key)
+		}
 		return nil, nil
 	}
 	result, err := strconv.ParseInt(value, 10, 64)

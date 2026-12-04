@@ -31,13 +31,12 @@ import (
 	"go.astrophena.name/base/cli"
 	"go.astrophena.name/base/logger"
 	"go.astrophena.name/base/syncx"
+	"go.astrophena.name/base/tgbot"
+	"go.astrophena.name/base/version"
 	"go.astrophena.name/tools/cmd/tgfeed/internal/admin"
-	"go.astrophena.name/tools/cmd/tgfeed/internal/ctxsleep"
 	"go.astrophena.name/tools/cmd/tgfeed/internal/diff"
-	"go.astrophena.name/tools/cmd/tgfeed/internal/sender"
 	"go.astrophena.name/tools/cmd/tgfeed/internal/state"
 	"go.astrophena.name/tools/cmd/tgfeed/internal/stats"
-	"go.astrophena.name/tools/cmd/tgfeed/internal/telegram"
 
 	"github.com/mmcdole/gofeed"
 )
@@ -55,6 +54,10 @@ const (
 	deliveryDrainTimeout  = 30 * time.Second
 	finalStateSaveTimeout = 30 * time.Second
 )
+
+type messageSender interface {
+	Send(ctx context.Context, msg tgbot.Message) ([]int, error)
+}
 
 func main() { cli.Main(new(fetcher)) }
 
@@ -87,7 +90,7 @@ type fetcher struct {
 	state         map[string]*state.Feed
 
 	stats  syncx.Protected[*stats.Run]
-	sender sender.Sender
+	sender messageSender
 	store  *state.Store
 
 	runLock *os.File
@@ -101,10 +104,13 @@ func (f *fetcher) Flags(fs *flag.FlagSet) {
 func (f *fetcher) Run(ctx context.Context) error {
 	env := cli.GetEnv(ctx)
 
-	// Load configuration from environment variables.
 	f.adminAddr = cmp.Or(f.adminAddr, env.Getenv("ADMIN_ADDR"), "localhost:3000")
 	f.chatID = cmp.Or(f.chatID, env.Getenv("CHAT_ID"))
-	f.errorThreadID = cmp.Or(f.errorThreadID, parseInt(env.Getenv("ERROR_THREAD_ID")))
+	if f.errorThreadID == 0 {
+		if id, err := strconv.ParseInt(env.Getenv("ERROR_THREAD_ID"), 10, 64); err == nil {
+			f.errorThreadID = id
+		}
+	}
 	f.ghToken = cmp.Or(f.ghToken, env.Getenv("GITHUB_TOKEN"))
 	f.stateDir = cmp.Or(f.stateDir, env.Getenv("STATE_DIRECTORY"))
 	if f.stateDir == "" {
@@ -125,9 +131,7 @@ func (f *fetcher) Run(ctx context.Context) error {
 		}
 	}
 
-	f.init.Do(func() {
-		f.doInit(ctx)
-	})
+	f.init.Do(func() { f.doInit(ctx) })
 
 	if f.dry {
 		f.slogLevel.Set(slog.LevelDebug)
@@ -139,7 +143,6 @@ func (f *fetcher) Run(ctx context.Context) error {
 		defer reader.Close()
 		return admin.Run(ctx, admin.Config{
 			Addr:       f.adminAddr,
-			StateDir:   f.stateDir,
 			Store:      f.store,
 			StatsStore: reader,
 			ValidateConfig: func(ctx context.Context, content string) error {
@@ -186,7 +189,7 @@ func defaultStateDir(env *cli.Env) (string, error) {
 }
 
 func (f *fetcher) needsLocalStateDir(command string) bool {
-	return f.remoteURL == "" || slices.Contains([]string{"admin", "run"}, command)
+	return f.remoteURL == "" || command == "admin" || command == "run"
 }
 
 func (f *fetcher) run(ctx context.Context) error {
@@ -213,44 +216,34 @@ func (f *fetcher) run(ctx context.Context) error {
 		return fmt.Errorf("loading state failed: %w", err)
 	}
 
-	// Buffered updates decouple fetch workers from update collection. Delivery
-	// starts after fetching so accepted items can be committed only after their
-	// messages and source acknowledgments succeed.
-	updates := make(chan *update, 100)
-	var queuedUpdates []*update
-
-	var collectWg sync.WaitGroup
-	collectWg.Go(func() {
-		for u := range updates {
-			queuedUpdates = append(queuedUpdates, u)
-		}
-	})
-
-	var fetchedFeeds atomic.Int64
-
-	for _, feed := range f.feeds {
-		if fdState, ok := f.getFeedState(feed.url); ok && fdState.DisabledNotifyPending {
-			err := fmt.Errorf("fetching feed %q failed after %d previous attempts: feed was disabled, to reenable it run 'tgfeed reenable %q'", feed.url, fdState.ErrorCount, feed.url)
+	for _, fd := range f.feeds {
+		if fdState, ok := f.existingFeedState(fd.url); ok && fdState.DisabledNotifyPending {
+			err := disabledFeedError(fd.url, fdState.ErrorCount, nil)
 			if nErr := f.errNotify(ctx, err); nErr != nil {
-				f.slog.Warn("failed to send pending error notification", "feed", feed.url, "error", nErr)
+				f.slog.Warn("failed to send pending error notification", "feed", fd.url, "error", nErr)
 			} else {
-				fdState, _ := f.feedState(feed.url)
 				fdState.DisabledNotifyPending = false
 			}
 		}
 	}
 
-	fetchWg := syncx.NewLimitedWaitGroup(fetchConcurrencyLimit)
-	for _, feed := range shuffle(f.feeds) {
-		fetchWg.Go(func() {
-			defer fetchedFeeds.Add(1)
-			f.runFeedFetch(ctx, feed, updates)
-		})
+	var (
+		updatesMu     sync.Mutex
+		queuedUpdates []*update
+	)
+	enqueue := func(u *update) {
+		updatesMu.Lock()
+		queuedUpdates = append(queuedUpdates, u)
+		updatesMu.Unlock()
 	}
 
+	fetchWg := syncx.NewLimitedWaitGroup(fetchConcurrencyLimit)
+	for _, fd := range shuffleFeeds(f.feeds) {
+		fetchWg.Go(func() {
+			f.runFeedFetch(ctx, fd, enqueue)
+		})
+	}
 	fetchWg.Wait()
-	close(updates)
-	collectWg.Wait()
 
 	runErr := f.deliverUpdates(ctx, queuedUpdates)
 	if err := ctx.Err(); err != nil {
@@ -258,6 +251,9 @@ func (f *fetcher) run(ctx context.Context) error {
 	}
 
 	f.cleanState()
+
+	stateSnapshot := f.feedStateSnapshot()
+	stateBytes, marshalErr := state.MarshalStateMap(stateSnapshot)
 
 	var m runtime.MemStats
 	runtime.ReadMemStats(&m)
@@ -268,31 +264,30 @@ func (f *fetcher) run(ctx context.Context) error {
 		if s.SuccessFeeds > 0 {
 			s.AvgFetchTime = s.TotalFetchTime / time.Duration(s.SuccessFeeds)
 		}
-		s.FetchLatencyMS = stats.QuantilesMS(s.FetchLatencySamples)
-		s.SendLatencyMS = stats.QuantilesMS(s.SendLatencySamples)
+		s.FetchLatencyMS = stats.PercentilesMS(s.FetchLatencySamples)
+		s.SendLatencyMS = stats.PercentilesMS(s.SendLatencySamples)
 		s.FinalizeRequestTimingStats()
 
-		stateSnapshot := f.feedStateSnapshot()
-		for _, feedState := range stateSnapshot {
-			s.SeenItemsEntriesTotal += len(feedState.SeenItems)
+		for _, st := range stateSnapshot {
+			s.SeenItemsEntriesTotal += len(st.SeenItems)
 		}
-		if stateBytes, err := state.MarshalStateMap(stateSnapshot); err == nil {
+		if marshalErr == nil {
 			s.StateBytesWritten = len(stateBytes)
 		}
 
-		s.TopSlowestFeeds = stats.TopFeedStats(s.FeedStatsByURL, func(a *stats.FeedStats, b *stats.FeedStats) int {
+		s.TopSlowestFeeds = stats.TopFeedStats(s.FeedStatsByURL, func(a, b *stats.FeedStats) int {
 			return cmp.Or(cmp.Compare(b.FetchDuration, a.FetchDuration), strings.Compare(a.URL, b.URL))
 		})
-		s.TopErrorFeeds = stats.TopFeedStats(s.FeedStatsByURL, func(a *stats.FeedStats, b *stats.FeedStats) int {
+		s.TopErrorFeeds = stats.TopFeedStats(s.FeedStatsByURL, func(a, b *stats.FeedStats) int {
 			return cmp.Or(cmp.Compare(b.Failures, a.Failures), strings.Compare(a.URL, b.URL))
 		})
-		s.TopNewItemFeeds = stats.TopFeedStats(s.FeedStatsByURL, func(a *stats.FeedStats, b *stats.FeedStats) int {
+		s.TopNewItemFeeds = stats.TopFeedStats(s.FeedStatsByURL, func(a, b *stats.FeedStats) int {
 			return cmp.Or(cmp.Compare(b.ItemsEnqueued, a.ItemsEnqueued), strings.Compare(a.URL, b.URL))
 		})
 		s.MemoryUsage = m.Alloc
 	})
 
-	f.slog.Debug("fetch finished", "fetched_count", fetchedFeeds.Load(), "all_count", len(f.feeds))
+	f.slog.Debug("fetch finished", "all_count", len(f.feeds))
 
 	if f.dry {
 		return runErr
@@ -300,13 +295,17 @@ func (f *fetcher) run(ctx context.Context) error {
 
 	saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), finalStateSaveTimeout)
 	defer cancel()
-	if err := f.saveFeedState(saveCtx); err != nil {
-		runErr = errors.Join(runErr, fmt.Errorf("saving state failed: %w", err))
+	saveErr := marshalErr
+	if saveErr == nil {
+		saveErr = f.store.SaveStateJSON(saveCtx, stateBytes)
+	}
+	if saveErr != nil {
+		runErr = errors.Join(runErr, fmt.Errorf("saving state failed: %w", saveErr))
 	}
 
 	f.stats.ReadAccess(func(s *stats.Run) {
 		if err := statsStore.SaveRun(saveCtx, s); err != nil {
-			f.slog.Warn("failed to upload stats", "error", err)
+			f.slog.Warn("failed to save stats", "error", err)
 		}
 	})
 
@@ -326,41 +325,33 @@ func (f *fetcher) deliverUpdates(ctx context.Context, updates []*update) error {
 	}
 	defer cancel()
 
-	var (
-		errsMu sync.Mutex
-		errs   []error
-	)
+	errs := make([]error, len(updates))
 	wg := syncx.NewLimitedWaitGroup(sendConcurrencyLimit)
-	for _, item := range updates {
+	for i, item := range updates {
 		wg.Go(func() {
-			if err := f.sendUpdate(deliveryCtx, item); err != nil {
-				errsMu.Lock()
-				errs = append(errs, err)
-				errsMu.Unlock()
-			}
+			errs[i] = f.sendUpdate(deliveryCtx, item)
 		})
 	}
 	wg.Wait()
 	return errors.Join(errs...)
 }
 
-func (f *fetcher) runFeedFetch(ctx context.Context, fd *feed, updates chan *update) {
+func (f *fetcher) runFeedFetch(ctx context.Context, fd *feed, enqueue func(*update)) {
 	var retries int
-
 	for {
-		retry, retryIn := f.fetch(ctx, fd, updates)
-		if !retry {
+		shouldRetry, retryIn := f.fetch(ctx, fd, enqueue)
+		if !shouldRetry {
 			break
 		}
 		if !f.retryFeedFetch(ctx, fd, retries, retryIn) {
 			break
 		}
-		retries += 1
+		retries++
 	}
 
 	if retries > 0 {
 		f.stats.WriteAccess(func(s *stats.Run) {
-			s.FeedsRetriedCount += 1
+			s.FeedsRetriedCount++
 		})
 	}
 }
@@ -381,10 +372,10 @@ func (f *fetcher) retryFeedFetch(ctx context.Context, fd *feed, retries int, ret
 	}
 
 	f.stats.WriteAccess(func(s *stats.Run) {
-		s.FetchRetriesTotal += 1
+		s.FetchRetriesTotal++
 		s.BackoffSleepTotal += retryIn
-		s.FeedStats(fd.url).Retries += 1
-		s.SpecialRateLimitRetries += 1
+		s.FeedStats(fd.url).Retries++
+		s.SpecialRateLimitRetries++
 	})
 	f.slog.Warn("retrying feed",
 		"feed", fd.url,
@@ -392,7 +383,18 @@ func (f *fetcher) retryFeedFetch(ctx context.Context, fd *feed, retries int, ret
 		"retries", retries+1,
 		"retry_limit", retryLimit,
 	)
-	return ctxsleep.Sleep(ctx, retryIn)
+	return sleepContext(ctx, retryIn)
+}
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 func (f *fetcher) cleanState() {
@@ -409,37 +411,37 @@ func (f *fetcher) listFeeds(ctx context.Context, w io.Writer) error {
 	}
 
 	var sb strings.Builder
-	for _, feed := range f.feeds {
-		state, hasState := f.getFeedState(feed.url)
-		fmt.Fprintf(&sb, "%s", feed.url)
+	for _, fd := range f.feeds {
+		st, hasState := f.feedStateCopy(fd.url)
+		sb.WriteString(fd.url)
 		if !hasState {
-			fmt.Fprintf(&sb, " \n")
+			sb.WriteString(" \n")
 			continue
 		}
 
-		fmt.Fprintf(&sb, " (")
-		if feed.title != "" {
-			fmt.Fprintf(&sb, "%q, ", feed.title)
+		sb.WriteString(" (")
+		if fd.title != "" {
+			fmt.Fprintf(&sb, "%q, ", fd.title)
 		}
-		fmt.Fprintf(&sb, "last updated %s", state.LastUpdated.Format(time.DateTime))
-		if state.ErrorCount > 0 {
-			fmt.Fprintf(&sb, ", failed %s, last error was %q", pluralize(int64(state.ErrorCount)), state.LastError)
+		fmt.Fprintf(&sb, "last updated %s", st.LastUpdated.Format(time.DateTime))
+		if st.ErrorCount > 0 {
+			fmt.Fprintf(&sb, ", failed %s, last error was %q", pluralize(int64(st.ErrorCount)), st.LastError)
 		}
-		if state.FetchCount > 0 {
-			fmt.Fprintf(&sb, ", fetched %s", pluralize(state.FetchCount))
-			if state.FetchFailCount > 0 {
-				failRate := (float32(state.FetchFailCount) / float32(state.FetchCount)) * 100
+		if st.FetchCount > 0 {
+			fmt.Fprintf(&sb, ", fetched %s", pluralize(st.FetchCount))
+			if st.FetchFailCount > 0 {
+				failRate := (float32(st.FetchFailCount) / float32(st.FetchCount)) * 100
 				fmt.Fprintf(&sb, ", failure rate %.2f%%", failRate)
 			}
 		}
-		if state.Disabled {
-			fmt.Fprintf(&sb, ", disabled")
+		if st.Disabled {
+			sb.WriteString(", disabled")
 		}
-		fmt.Fprintf(&sb, ")\n")
+		sb.WriteString(")\n")
 	}
 
-	io.WriteString(w, sb.String())
-	return nil
+	_, err := io.WriteString(w, sb.String())
+	return err
 }
 
 func pluralize(n int64) string {
@@ -499,14 +501,14 @@ func (f *fetcher) edit(ctx context.Context) error {
 
 		f.logf("You've made these changes:")
 		f.logf("%s", diff.Diff("old", []byte(f.config), "new", edited))
-		if !f.ask("Do you want to save?", env.Stdin) {
+		if !f.ask("Do you want to save?", env.Stdin, env.Stdout) {
 			return nil
 		}
 
 		_, err = f.parseConfig(ctx, string(edited))
 		if err != nil {
 			f.logf("Invalid config.star: %v", err)
-			if f.ask("Do you want to try editing again?", env.Stdin) {
+			if f.ask("Do you want to try editing again?", env.Stdin, env.Stdout) {
 				continue
 			}
 			return err
@@ -524,29 +526,25 @@ func (f *fetcher) reenable(ctx context.Context, url string) error {
 		return err
 	}
 
-	_, ok := f.getFeedState(url)
+	fdState, ok := f.existingFeedState(url)
 	if !ok {
 		return fmt.Errorf("%q: %w", url, errNoFeed)
 	}
 
-	fdState, _ := f.feedState(url)
 	fdState.Reenable()
 	return f.saveFeedState(ctx)
 }
 
-// ask prompts the user for a yes or no answer.
-func (f *fetcher) ask(prompt string, stdin io.Reader) bool {
+func (f *fetcher) ask(prompt string, stdin io.Reader, stdout io.Writer) bool {
 	r := bufio.NewReader(stdin)
 	for {
-		fmt.Printf("%s (y/n): ", prompt)
+		fmt.Fprintf(stdout, "%s (y/n): ", prompt)
 		input, err := r.ReadString('\n')
-		if err != nil {
-			f.logf("Error reading input.")
-			continue
+		if err != nil && (!errors.Is(err, io.EOF) || input == "") {
+			return false
 		}
 
-		input = strings.TrimSpace(strings.ToLower(input))
-		switch input {
+		switch strings.TrimSpace(strings.ToLower(input)) {
 		case "y", "yes":
 			return true
 		case "n", "no":
@@ -556,25 +554,26 @@ func (f *fetcher) ask(prompt string, stdin io.Reader) bool {
 	}
 }
 
-func parseInt(s string) int64 {
-	i, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		return 0
-	}
-	return i
+func shuffleFeeds(feeds []*feed) []*feed {
+	out := slices.Clone(feeds)
+	rand.Shuffle(len(out), func(i, j int) {
+		out[i], out[j] = out[j], out[i]
+	})
+	return out
 }
 
-func shuffle[S any](s []S) []S {
-	s2 := slices.Clone(s)
-	rand.Shuffle(len(s2), func(i, j int) {
-		s2[i], s2[j] = s2[j], s2[i]
-	})
-	return s2
+func disabledFeedError(url string, attempts int, cause error) error {
+	if cause != nil {
+		return fmt.Errorf("fetching feed %q failed after %d previous attempts: %v; feed was disabled, to reenable it run 'tgfeed reenable %q'", url, attempts, cause, url)
+	}
+	return fmt.Errorf("fetching feed %q failed after %d previous attempts: feed was disabled, to reenable it run 'tgfeed reenable %q'", url, attempts, url)
 }
 
 func (f *fetcher) doInit(ctx context.Context) {
 	env := cli.GetEnv(ctx)
-	f.logf = log.New(env.Stderr, "", 0).Printf
+	if f.logf == nil {
+		f.logf = log.New(env.Stderr, "", 0).Printf
+	}
 
 	if f.httpc == nil {
 		f.httpc = &http.Client{
@@ -588,10 +587,11 @@ func (f *fetcher) doInit(ctx context.Context) {
 	f.slog = l.Logger
 
 	if f.sender == nil {
-		f.sender = telegram.New(telegram.Config{
-			ChatID:     f.chatID,
+		f.sender = tgbot.New(tgbot.Config{
 			Token:      f.tgToken,
 			HTTPClient: f.httpc,
+			Attempts:   5,
+			UserAgent:  version.UserAgent(),
 			Logger:     f.slog,
 		})
 	}

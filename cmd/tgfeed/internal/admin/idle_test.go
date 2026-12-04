@@ -8,45 +8,45 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func TestTracker(t *testing.T) {
-	os.Setenv("EXIT_IDLE_TIME", "50ms")
-	t.Cleanup(func() { os.Unsetenv("EXIT_IDLE_TIME") })
+	t.Setenv("LISTEN_PID", "1")
+	t.Setenv("EXIT_IDLE_TIME", "1m")
 
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
 
-	tracker := newTracker(cancel, func() bool { return true })
-	if tracker == nil {
-		t.Fatal("newTracker() = nil, want non-nil")
-	}
-	tracker.lastActivity.Store(time.Now().Add(-1 * time.Hour).Unix())
+		tr := newTracker(cancel)
+		if tr == nil {
+			t.Fatal("newTracker() = nil, want non-nil")
+		}
+		go tr.run(ctx)
 
-	go tracker.runActivityMonitor(ctx, 10*time.Millisecond)
+		time.Sleep(45 * time.Second)
+		synctest.Wait()
+		if ctx.Err() != nil {
+			t.Fatal("context canceled before idle timeout")
+		}
 
-	select {
-	case <-ctx.Done():
-		// Test passed.
-	case <-time.After(100 * time.Millisecond):
-		t.Fatal("context was not canceled")
-	}
-}
+		// Request refreshes activity timestamp.
+		h := tr.handler(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
 
-func TestTracker_Handler(t *testing.T) {
-	tracker := &tracker{}
-	tracker.lastActivity.Store(time.Now().Add(-1 * time.Hour).Unix())
+		time.Sleep(45 * time.Second)
+		synctest.Wait()
+		if ctx.Err() != nil {
+			t.Fatal("context canceled despite recent activity")
+		}
 
-	r := httptest.NewRequest(http.MethodGet, "/", nil)
-	rr := httptest.NewRecorder()
-
-	handler := tracker.handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	handler.ServeHTTP(rr, r)
-
-	if time.Since(time.Unix(tracker.lastActivity.Load(), 0)) > 1*time.Second {
-		t.Error("lastActivity was not updated")
-	}
+		time.Sleep(45 * time.Second)
+		synctest.Wait()
+		if ctx.Err() == nil {
+			t.Fatal("context was not canceled after idle timeout")
+		}
+	})
 }
