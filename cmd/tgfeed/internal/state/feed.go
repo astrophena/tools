@@ -9,7 +9,25 @@ import (
 	"time"
 )
 
-// Clone returns a deep copy of feed state.
+// Feed is the persisted state of a feed.
+type Feed struct {
+	Disabled              bool                 `json:"disabled"`
+	DisabledNotifyPending bool                 `json:"disabled_notify_pending,omitempty"`
+	LastUpdated           time.Time            `json:"last_updated"`
+	LastModified          string               `json:"last_modified,omitempty"`
+	ETag                  string               `json:"etag,omitempty"`
+	ErrorCount            int                  `json:"error_count,omitempty"`
+	LastError             string               `json:"last_error,omitempty"`
+	SeenItems             map[string]time.Time `json:"seen_items,omitempty"`
+	PendingItems          map[string]time.Time `json:"pending_items,omitempty"`
+	FetchCount            int64                `json:"fetch_count"`
+	FetchFailCount        int64                `json:"fetch_fail_count"`
+}
+
+// NewFeed returns a feed state with LastUpdated set to now.
+func NewFeed(now time.Time) *Feed { return &Feed{LastUpdated: now} }
+
+// Clone returns a deep copy of f.
 func (f *Feed) Clone() *Feed {
 	if f == nil {
 		return nil
@@ -20,14 +38,14 @@ func (f *Feed) Clone() *Feed {
 	return &cp
 }
 
-// MarkNotModified applies bookkeeping for a 304 response.
+// MarkNotModified updates f after a 304 response.
 func (f *Feed) MarkNotModified(now time.Time) {
 	f.LastUpdated = now
 	f.ErrorCount = 0
 	f.LastError = ""
 }
 
-// UpdateCacheHeaders persists response cache headers.
+// UpdateCacheHeaders records HTTP caching headers from a response.
 func (f *Feed) UpdateCacheHeaders(etag, lastModified string) {
 	f.ETag = etag
 	if lastModified != "" {
@@ -35,14 +53,13 @@ func (f *Feed) UpdateCacheHeaders(etag, lastModified string) {
 	}
 }
 
-// MarkFetchSuccess applies bookkeeping for a successful fetch.
+// MarkFetchSuccess updates f after a successful fetch.
 func (f *Feed) MarkFetchSuccess(now time.Time) {
 	f.MarkNotModified(now)
 	f.FetchCount++
 }
 
-// MarkFetchFailure applies bookkeeping for a failed fetch and reports whether
-// this failure transitioned the feed into disabled state.
+// MarkFetchFailure records a fetch failure and reports whether f was just disabled.
 func (f *Feed) MarkFetchFailure(err error, threshold int) (disabled bool) {
 	f.FetchFailCount++
 	f.ErrorCount++
@@ -55,7 +72,7 @@ func (f *Feed) MarkFetchFailure(err error, threshold int) (disabled bool) {
 	return false
 }
 
-// Reenable clears failure markers and enables future fetching.
+// Reenable clears failure state and re-enables fetching.
 func (f *Feed) Reenable() {
 	f.Disabled = false
 	f.DisabledNotifyPending = false
@@ -63,27 +80,27 @@ func (f *Feed) Reenable() {
 	f.LastError = ""
 }
 
-// PrepareSeenItems initializes seen-items storage and drops stale entries.
-//
-// It reports whether the map was initialized and how many entries were pruned.
+// PrepareSeenItems initializes SeenItems and removes entries older than cleanupPeriod.
+// It reports whether SeenItems was initialized and how many entries were pruned.
 func (f *Feed) PrepareSeenItems(now time.Time, cleanupPeriod time.Duration) (justEnabled bool, pruned int) {
 	if f.SeenItems == nil {
 		f.SeenItems = make(map[string]time.Time)
 		justEnabled = true
 	}
-	for guid, seenAt := range f.SeenItems {
-		if now.Sub(seenAt) > cleanupPeriod {
-			delete(f.SeenItems, guid)
-			pruned++
-		}
-	}
-	for guid, pendingAt := range f.PendingItems {
-		if now.Sub(pendingAt) > cleanupPeriod {
-			delete(f.PendingItems, guid)
-			pruned++
-		}
-	}
+	pruned += pruneExpired(f.SeenItems, now, cleanupPeriod)
+	pruned += pruneExpired(f.PendingItems, now, cleanupPeriod)
 	return justEnabled, pruned
+}
+
+func pruneExpired(items map[string]time.Time, now time.Time, maxAge time.Duration) int {
+	pruned := 0
+	for guid, ts := range items {
+		if now.Sub(ts) > maxAge {
+			delete(items, guid)
+			pruned++
+		}
+	}
+	return pruned
 }
 
 // IsSeen reports whether guid was already processed.
@@ -100,13 +117,13 @@ func (f *Feed) MarkSeen(guid string, now time.Time) {
 	f.SeenItems[guid] = now
 }
 
-// IsPending reports whether guid was accepted but not completely delivered.
+// IsPending reports whether guid is awaiting delivery.
 func (f *Feed) IsPending(guid string) bool {
 	_, ok := f.PendingItems[guid]
 	return ok
 }
 
-// MarkPending records guid as awaiting successful delivery.
+// MarkPending records guid as awaiting delivery.
 func (f *Feed) MarkPending(guid string, now time.Time) {
 	if guid == "" {
 		return
@@ -117,7 +134,7 @@ func (f *Feed) MarkPending(guid string, now time.Time) {
 	f.PendingItems[guid] = now
 }
 
-// CommitPending records guid as seen and removes its pending delivery marker.
+// CommitPending records guid as seen and removes it from PendingItems.
 func (f *Feed) CommitPending(guid string, now time.Time) {
 	delete(f.PendingItems, guid)
 	f.MarkSeen(guid, now)

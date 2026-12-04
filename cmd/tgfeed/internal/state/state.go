@@ -17,58 +17,29 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"go.astrophena.name/base/request"
 	"go.astrophena.name/base/safefile"
 	"go.astrophena.name/base/version"
 )
 
-// Feed is the persisted state of a feed.
-type Feed struct {
-	Disabled              bool                 `json:"disabled"`
-	DisabledNotifyPending bool                 `json:"disabled_notify_pending,omitempty"`
-	LastUpdated           time.Time            `json:"last_updated"`
-	LastModified          string               `json:"last_modified,omitempty"`
-	ETag                  string               `json:"etag,omitempty"`
-	ErrorCount            int                  `json:"error_count,omitempty"`
-	LastError             string               `json:"last_error,omitempty"`
-	SeenItems             map[string]time.Time `json:"seen_items,omitempty"`
-	PendingItems          map[string]time.Time `json:"pending_items,omitempty"`
-	FetchCount            int64                `json:"fetch_count"`
-	FetchFailCount        int64                `json:"fetch_fail_count"`
-}
-
-// NewFeed initializes a feed state record with a non-zero LastUpdated value.
-func NewFeed(now time.Time) *Feed {
-	return &Feed{
-		LastUpdated: now,
-	}
-}
-
-// Snapshot is the full persisted state returned by [Store.LoadSnapshot].
+// Snapshot is the persisted state returned by [Store.LoadSnapshot].
 type Snapshot struct {
-	// Config is tgfeed Starlark configuration content.
-	Config string
-	// State maps feed URL to persisted feed runtime state.
-	State map[string]*Feed
-	// ErrorTemplate is the template used for fetch failure notifications.
+	Config        string
+	State         map[string]*Feed
 	ErrorTemplate string
 }
 
 // Options configures [NewStore].
 type Options struct {
-	// StateDir is a local directory used when RemoteURL is empty.
+	// StateDir is used when RemoteURL is empty.
 	StateDir string
-	// RemoteURL enables remote mode when non-empty.
-	//
-	// If it starts with "/", it is treated as a Unix socket path.
+	// RemoteURL enables remote admin API mode.
+	// A leading "/" selects a Unix socket path.
 	RemoteURL string
-	// HTTPClient is used for remote HTTP mode.
-	//
-	// It is ignored for Unix socket mode.
+	// HTTPClient is used for remote HTTP requests (ignored for Unix sockets).
 	HTTPClient *http.Client
-	// DefaultErrorTemplate is used when error.tmpl does not exist.
+	// DefaultErrorTemplate is returned when error.tmpl does not exist.
 	DefaultErrorTemplate string
 }
 
@@ -103,6 +74,7 @@ type errorResponse struct {
 	Error string `json:"error"`
 }
 
+// LoadSnapshot loads configuration, feed state, and the error template.
 func (s *Store) LoadSnapshot(ctx context.Context) (*Snapshot, error) {
 	config, err := s.LoadConfig(ctx)
 	if err != nil {
@@ -123,13 +95,14 @@ func (s *Store) LoadSnapshot(ctx context.Context) (*Snapshot, error) {
 	}, nil
 }
 
+// LoadConfig reads config.star from disk or the remote admin API.
 func (s *Store) LoadConfig(ctx context.Context) (string, error) {
 	if s.opts.RemoteURL == "" {
-		configBytes, err := os.ReadFile(filepath.Join(s.opts.StateDir, "config.star"))
+		b, err := os.ReadFile(filepath.Join(s.opts.StateDir, "config.star"))
 		if err != nil {
 			return "", err
 		}
-		return string(configBytes), nil
+		return string(b), nil
 	}
 	b, err := s.fetch(ctx, "/api/config")
 	if err != nil {
@@ -138,13 +111,14 @@ func (s *Store) LoadConfig(ctx context.Context) (string, error) {
 	return string(b), nil
 }
 
+// LoadState reads state.json from disk or the remote admin API.
 func (s *Store) LoadState(ctx context.Context) (map[string]*Feed, error) {
 	if s.opts.RemoteURL == "" {
-		stateBytes, err := os.ReadFile(filepath.Join(s.opts.StateDir, "state.json"))
+		b, err := os.ReadFile(filepath.Join(s.opts.StateDir, "state.json"))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil, err
 		}
-		return UnmarshalStateMap(stateBytes)
+		return UnmarshalStateMap(b)
 	}
 	b, err := s.fetch(ctx, "/api/state")
 	if err != nil {
@@ -157,13 +131,14 @@ func (s *Store) LoadState(ctx context.Context) (map[string]*Feed, error) {
 	return stateMap, nil
 }
 
+// LoadErrorTemplate reads error.tmpl from disk or the remote admin API.
 func (s *Store) LoadErrorTemplate(ctx context.Context) (string, error) {
 	if s.opts.RemoteURL == "" {
-		errorTemplateBytes, err := os.ReadFile(filepath.Join(s.opts.StateDir, "error.tmpl"))
+		b, err := os.ReadFile(filepath.Join(s.opts.StateDir, "error.tmpl"))
 		if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return "", err
 		}
-		return cmp.Or(string(errorTemplateBytes), s.opts.DefaultErrorTemplate), nil
+		return cmp.Or(string(b), s.opts.DefaultErrorTemplate), nil
 	}
 	b, err := s.fetch(ctx, "/api/error-template")
 	if err != nil {
@@ -172,30 +147,16 @@ func (s *Store) LoadErrorTemplate(ctx context.Context) (string, error) {
 	return string(b), nil
 }
 
-func (s *Store) fetch(ctx context.Context, endpoint string) ([]byte, error) {
-	b, err := request.Make[request.Bytes](ctx, request.Params{
-		Method:     http.MethodGet,
-		Headers:    map[string]string{"User-Agent": version.UserAgent()},
-		URL:        s.baseURL + endpoint,
-		HTTPClient: s.httpClient,
-	})
-	if statusErr, ok := errors.AsType[*request.StatusError](err); ok {
-		var response errorResponse
-		if json.Unmarshal(statusErr.Body, &response) == nil && response.Error != "" {
-			return nil, errors.New(response.Error)
-		}
-	}
-	return b, err
-}
-
-func (s *Store) SaveState(ctx context.Context, state map[string]*Feed) error {
-	b, err := MarshalStateMap(state)
+// SaveState encodes and writes feed state.
+func (s *Store) SaveState(ctx context.Context, stateMap map[string]*Feed) error {
+	b, err := MarshalStateMap(stateMap)
 	if err != nil {
 		return err
 	}
 	return s.SaveStateJSON(ctx, b)
 }
 
+// SaveStateJSON writes raw feed state JSON.
 func (s *Store) SaveStateJSON(ctx context.Context, content []byte) error {
 	if s.opts.RemoteURL == "" {
 		return safefile.WriteFile(filepath.Join(s.opts.StateDir, "state.json"), content, 0o644)
@@ -206,6 +167,7 @@ func (s *Store) SaveStateJSON(ctx context.Context, content []byte) error {
 	return nil
 }
 
+// SaveConfig writes config.star.
 func (s *Store) SaveConfig(ctx context.Context, config string) error {
 	if s.opts.RemoteURL == "" {
 		return safefile.WriteFile(filepath.Join(s.opts.StateDir, "config.star"), []byte(config), 0o644)
@@ -216,6 +178,7 @@ func (s *Store) SaveConfig(ctx context.Context, config string) error {
 	return nil
 }
 
+// SaveErrorTemplate writes error.tmpl.
 func (s *Store) SaveErrorTemplate(ctx context.Context, content string) error {
 	if s.opts.RemoteURL == "" {
 		return safefile.WriteFile(filepath.Join(s.opts.StateDir, "error.tmpl"), []byte(content), 0o644)
@@ -226,13 +189,12 @@ func (s *Store) SaveErrorTemplate(ctx context.Context, content string) error {
 	return nil
 }
 
-// MarshalStateMap encodes feed state as stable, indented JSON for persistence.
+// MarshalStateMap encodes feed state as indented JSON.
 func MarshalStateMap(stateMap map[string]*Feed) ([]byte, error) {
 	return json.MarshalIndent(stateMap, "", "  ")
 }
 
 // UnmarshalStateMap decodes feed state JSON.
-//
 // Empty input returns an empty map.
 func UnmarshalStateMap(b []byte) (map[string]*Feed, error) {
 	stateMap := make(map[string]*Feed)
@@ -245,6 +207,16 @@ func UnmarshalStateMap(b []byte) (map[string]*Feed, error) {
 	return stateMap, nil
 }
 
+func (s *Store) fetch(ctx context.Context, endpoint string) ([]byte, error) {
+	b, err := request.Make[request.Bytes](ctx, request.Params{
+		Method:     http.MethodGet,
+		Headers:    map[string]string{"User-Agent": version.UserAgent()},
+		URL:        s.baseURL + endpoint,
+		HTTPClient: s.httpClient,
+	})
+	return b, unwrapStatusError(err)
+}
+
 func (s *Store) saveRemote(ctx context.Context, endpoint, contentType string, content []byte) error {
 	_, err := request.Make[request.IgnoreResponse](ctx, request.Params{
 		Method:         http.MethodPut,
@@ -254,5 +226,15 @@ func (s *Store) saveRemote(ctx context.Context, endpoint, contentType string, co
 		WantStatusCode: http.StatusNoContent,
 		HTTPClient:     s.httpClient,
 	})
+	return unwrapStatusError(err)
+}
+
+func unwrapStatusError(err error) error {
+	if statusErr, ok := errors.AsType[*request.StatusError](err); ok {
+		var response errorResponse
+		if json.Unmarshal(statusErr.Body, &response) == nil && response.Error != "" {
+			return errors.New(response.Error)
+		}
+	}
 	return err
 }

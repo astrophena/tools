@@ -23,9 +23,8 @@ var update = flag.Bool("update", false, "update golden files in testdata")
 // Updating this test:
 //
 //	$ GITHUB_TOKEN="$(gh auth token)" go test -update -httprecord testdata/handler.httprr
-//
-
 func TestHandler(t *testing.T) {
+	t.Parallel()
 	rec, err := rr.Open(filepath.Join("testdata", "handler.httprr"), http.DefaultTransport)
 	if err != nil {
 		t.Fatal(err)
@@ -70,6 +69,7 @@ func TestHandler(t *testing.T) {
 }
 
 func TestRewriteURL(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"https://github.com/actions":                                 "https://github.com/actions",
 		"https://api.github.com/repos/astrophena/tools/pulls/10":     "https://github.com/astrophena/tools/pull/10",
@@ -78,9 +78,9 @@ func TestRewriteURL(t *testing.T) {
 		"https://api.github.com/repos/astrophena/pulls/pulls/1":      "https://github.com/astrophena/pulls/pull/1",
 	}
 
-	for got, want := range cases {
-		if rewriteURL(got) != want {
-			t.Errorf("rewriteURL(%q) != %q", got, want)
+	for in, want := range cases {
+		if got := rewriteURL(in); got != want {
+			t.Errorf("rewriteURL(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

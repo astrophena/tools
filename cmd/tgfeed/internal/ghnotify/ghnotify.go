@@ -71,12 +71,16 @@ type feedItem struct {
 
 const ghAPI = "https://api.github.com"
 
-func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	headers := map[string]string{
-		"Authorization": "Bearer " + h.token,
+func githubHeaders(token string) map[string]string {
+	return map[string]string{
+		"Authorization": "Bearer " + token,
 		"Accept":        "application/vnd.github.v3+json",
 		"User-Agent":    "ghnotify (+https://astrophena.name/bleep-bloop)",
 	}
+}
+
+func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	headers := githubHeaders(h.token)
 
 	var allNotifications []notification
 	for page := 1; page <= 10; page++ {
@@ -211,49 +215,45 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	// Ignored notifications can be marked read immediately.
 	if err := MarkAsDone(r.Context(), h.token, h.client, ignoredIDs); err != nil {
-		web.RespondJSONError(w, r, fmt.Errorf("marking ignored notifications as done failed: %v", err))
+		web.RespondJSONError(w, r, fmt.Errorf("mark ignored notifications as done: %w", err))
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
 	web.RespondJSON(w, feed)
 }
 
-// MarkAsDone marks GitHub notification threads as read after their downstream
-// delivery has succeeded.
+// MarkAsDone marks GitHub notification threads as read after delivery succeeds.
 func MarkAsDone(ctx context.Context, token string, client *http.Client, ids []string) error {
+	headers := githubHeaders(token)
+	var scrubber *strings.Replacer
+	if token != "" {
+		scrubber = strings.NewReplacer(token, "REDACTED")
+	}
 	for _, id := range ids {
-		u := fmt.Sprintf("%s/notifications/threads/%s", ghAPI, id)
-		req, err := http.NewRequestWithContext(ctx, http.MethodDelete, u, nil)
+		_, err := request.Make[request.IgnoreResponse](ctx, request.Params{
+			Method:         http.MethodDelete,
+			URL:            fmt.Sprintf("%s/notifications/threads/%s", ghAPI, id),
+			Headers:        headers,
+			WantStatusCode: http.StatusNoContent,
+			HTTPClient:     client,
+			Scrubber:       scrubber,
+		})
 		if err != nil {
 			return err
-		}
-
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Accept", "application/vnd.github.v3+json")
-		req.Header.Set("User-Agent", "ghnotify (+https://astrophena.name/bleep-bloop)")
-
-		res, err := client.Do(req)
-		if err != nil {
-			return err
-		}
-		res.Body.Close()
-
-		if res.StatusCode != http.StatusNoContent {
-			return fmt.Errorf("want 204, got %d", res.StatusCode)
 		}
 	}
 	return nil
 }
 
-func rewriteURL(url string) string {
-	url = strings.ReplaceAll(url, "https://api.github.com/repos/", "https://github.com/")
-	// Fix PR links. Replace only the last occurrence of /pulls/ to avoid
-	// misidentifying repositories named "pulls".
-	if i := strings.LastIndex(url, "/pulls/"); i != -1 {
-		url = url[:i] + "/pull/" + url[i+len("/pulls/"):]
+func rewriteURL(raw string) string {
+	if rest, ok := strings.CutPrefix(raw, "https://api.github.com/repos/"); ok {
+		raw = "https://github.com/" + rest
 	}
-	return url
+	// Replace only the last /pulls/ so repositories named "pulls" are preserved.
+	if i := strings.LastIndex(raw, "/pulls/"); i != -1 {
+		raw = raw[:i] + "/pull/" + raw[i+len("/pulls/"):]
+	}
+	return raw
 }
 
 const ignoredAuthor = "google-labs-jules[bot]"
