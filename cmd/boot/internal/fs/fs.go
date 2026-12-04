@@ -139,9 +139,6 @@ func (m *module) syncTree(thread *starlark.Thread, b *starlark.Builtin, args sta
 	if owner != "" || group != "" {
 		summary += fmt.Sprintf(" (owner %s:%s)", owner, group)
 	}
-	if sudo {
-		summary += " (sudo)"
-	}
 
 	boot.AddAction(thread, boot.Action{
 		Title:        "rsync " + filepath.Base(dst),

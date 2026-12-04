@@ -18,6 +18,8 @@ import (
 
 	boot "go.astrophena.name/tools/cmd/boot/internal"
 	"go.astrophena.name/tools/cmd/boot/internal/testutil"
+
+	"go.starlark.net/starlark"
 )
 
 func TestPackageManagerMissing(t *testing.T) {
@@ -409,5 +411,43 @@ func TestUpdateReportsRebootAfterSuccessfulApply(t *testing.T) {
 				t.Fatalf("warning = %q, want %q", got, tc.wantWarning)
 			}
 		})
+	}
+}
+
+func TestInstallSummary(t *testing.T) {
+	testutil.Commands(t, map[string]string{
+		"pacman": `#!/bin/sh
+if [ "$1" = "-T" ]; then
+    echo "vim"
+    exit 127
+fi
+exit 0
+`,
+		"sudo": `#!/bin/sh
+exec "$@"
+`,
+	})
+
+	h := testutil.NewTask(t, "test")
+	m := &module{
+		rt:          &boot.Runtime{},
+		managerName: "pacman",
+	}
+	pkgs := starlark.NewList([]starlark.Value{starlark.String("git"), starlark.String("vim")})
+	action := h.EmitOne("pkg.install", m.install, starlark.Tuple{pkgs}, nil)
+	if action.Summary != "install 2 packages with pacman" {
+		t.Fatalf("Summary = %q, want %q", action.Summary, "install 2 packages with pacman")
+	}
+	if _, err := action.Apply(t.Context(), true); err != nil {
+		t.Fatal(err)
+	}
+	if got := action.Describe(); got != "install packages with pacman: would install vim" {
+		t.Fatalf("plan Describe() = %q", got)
+	}
+	if _, err := action.Apply(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	if got := action.Describe(); got != "install packages with pacman: vim" {
+		t.Fatalf("apply Describe() = %q", got)
 	}
 }

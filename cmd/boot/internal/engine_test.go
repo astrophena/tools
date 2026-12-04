@@ -9,7 +9,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -329,12 +328,7 @@ func TestPrepareSudo(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("sudo is not needed when running as root")
 	}
-	marker := filepath.Join(t.TempDir(), "sudo-ran")
-	writeFakeSudo(t, "#!/bin/sh\ntouch "+marker+"\n")
-
-	engine := &Engine{Runtime: &Runtime{}}
-	var out bytes.Buffer
-	if err := engine.prepareSudo(t.Context(), &out, []taskRun{
+	runs := []taskRun{
 		{
 			task: &task{
 				id:           "root_task",
@@ -352,23 +346,56 @@ func TestPrepareSudo(t *testing.T) {
 			status: taskPending,
 			prepared: []Action{
 				{
-					Summary:      "sync tree prefs/etc to /etc (sudo)",
+					Summary:      "sync tree /home/alice/prefs/etc to /etc (owner root:root)",
 					RequiresSudo: true,
 				},
 			},
 		},
-	}); err != nil {
-		t.Fatal(err)
 	}
-	if _, err := os.Stat(marker); err != nil {
-		t.Fatalf("sudo was not called: %v", err)
-	}
-	assertContains(t, out.String(), "Boot requests administrator permissions to run the following tasks and actions:", "sudo prompt")
-	assertContains(t, out.String(), "  - task root_task: Root task", "sudo prompt")
-	assertContains(t, out.String(), "  - setup_etc: sync tree prefs/etc to /etc (sudo)", "sudo prompt")
-	if strings.Contains(out.String(), "task setup_etc:") {
-		t.Fatalf("sudo prompt included task fallback when action reason existed:\n%s", out.String())
-	}
+
+	t.Run("cached_credentials_stay_quiet", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "sudo-ran")
+		writeFakeSudo(t, "#!/bin/sh\ntouch "+marker+"\n")
+
+		engine := &Engine{Runtime: &Runtime{Home: "/home/alice", Interactive: true}}
+		var out bytes.Buffer
+		if err := engine.prepareSudo(t.Context(), &out, runs); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(marker); err != nil {
+			t.Fatalf("sudo was not called: %v", err)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("cached sudo wrote unexpected output:\n%s", out.String())
+		}
+	})
+
+	t.Run("interactive_prompt_groups_by_task", func(t *testing.T) {
+		writeFakeSudo(t, `#!/bin/sh
+case "$*" in
+"-n -v") exit 1 ;;
+"-v") exit 0 ;;
+*) exit 2 ;;
+esac
+`)
+		engine := &Engine{Runtime: &Runtime{
+			Home:        "/home/alice",
+			Interactive: true,
+			Stdin:       strings.NewReader("password\n"),
+		}}
+		var out bytes.Buffer
+		if err := engine.prepareSudo(t.Context(), &out, runs); err != nil {
+			t.Fatal(err)
+		}
+		want := strings.Join([]string{
+			"=== [!] Sudo required ===",
+			"  * Root task (root_task)",
+			"  * Install /etc files (setup_etc)",
+			"    - sync tree ~/prefs/etc to /etc (owner root:root)",
+			"=========================",
+		}, "\n")
+		assertContains(t, out.String(), want, "sudo prompt")
+	})
 }
 
 func TestAuthenticateSudo(t *testing.T) {
@@ -376,6 +403,7 @@ func TestAuthenticateSudo(t *testing.T) {
 		script      string
 		interactive bool
 		stdin       string
+		prompt      string
 		wantCalls   string
 		wantOut     string
 		wantErr     string
@@ -389,6 +417,7 @@ case "$*" in
 esac
 `,
 			interactive: true,
+			prompt:      "=== [!] Sudo required ===\n",
 			wantCalls:   "-n -v",
 		},
 		"interactive_fallback": {
@@ -402,8 +431,9 @@ esac
 `,
 			interactive: true,
 			stdin:       "password\n",
+			prompt:      "=== [!] Sudo required ===\n",
 			wantCalls:   "-n -v\n-v",
-			wantOut:     "[sudo] password for test:\n",
+			wantOut:     "=== [!] Sudo required ===\n[sudo] password for test:\n",
 		},
 		"non_interactive_failure": {
 			script: `#!/bin/sh
@@ -413,6 +443,7 @@ case "$*" in
 *) exit 2 ;;
 esac
 `,
+			prompt:    "=== [!] Sudo required ===\n",
 			wantCalls: "-n -v",
 			wantErr:   "sudo: a password is required",
 		},
@@ -431,11 +462,7 @@ esac
 				rt.Stdin = strings.NewReader(tc.stdin)
 			}
 			var out bytes.Buffer
-			w := io.Writer(&out)
-			if tc.wantErr != "" {
-				w = io.Discard
-			}
-			err := authenticateSudo(t.Context(), rt, w)
+			err := authenticateSudo(t.Context(), rt, &out, tc.prompt)
 			if tc.wantErr != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
 					t.Fatalf("error = %v, want %q", err, tc.wantErr)
@@ -481,7 +508,7 @@ func TestRunPlanDoesNotPromptForSudo(t *testing.T) {
 	if err := engine.Run(t.Context(), &out, Selection{}, RunOptions{DryRun: true, Verbose: true}); err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(out.String(), "Boot requests administrator permissions") {
+	if strings.Contains(out.String(), "Sudo required") {
 		t.Fatalf("plan prompted for sudo:\n%s", out.String())
 	}
 	if _, err := os.Stat(marker); !errors.Is(err, fs.ErrNotExist) {

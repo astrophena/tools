@@ -15,9 +15,12 @@ import (
 type colorCode string
 
 const (
-	colorGreen  colorCode = "\033[32m"
-	colorYellow colorCode = "\033[33m"
-	colorRed    colorCode = "\033[31m"
+	colorBold       colorCode = "\033[1m"
+	colorDim        colorCode = "\033[2m"
+	colorGreen      colorCode = "\033[32m"
+	colorYellow     colorCode = "\033[33m"
+	colorBoldYellow colorCode = "\033[1;33m"
+	colorRed        colorCode = "\033[31m"
 )
 
 type printer struct {

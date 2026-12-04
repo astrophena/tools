@@ -74,6 +74,7 @@ func (m *module) update(thread *starlark.Thread, b *starlark.Builtin, args starl
 			defer summaryMu.Unlock()
 			return currentSummary
 		},
+		RequiresSudo: m.rt.NeedsSudo(),
 		Apply: func(ctx context.Context, dryRun bool) (boot.Result, error) {
 			if _, err := os.Stat(src); err != nil {
 				return "", err

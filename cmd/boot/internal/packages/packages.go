@@ -93,9 +93,23 @@ func (m *module) install(thread *starlark.Thread, b *starlark.Builtin, args star
 		return nil, err
 	}
 
+	summary := fmt.Sprintf("install %s with %s", packageCount(len(names)), pm.name())
+	currentSummary := summary
+	var summaryMu sync.Mutex
+	setSummary := func(next string) {
+		summaryMu.Lock()
+		currentSummary = next
+		summaryMu.Unlock()
+	}
+
 	boot.AddAction(thread, boot.Action{
-		Title:        pm.name() + " install",
-		Summary:      fmt.Sprintf("install packages with %s: %s", pm.name(), strings.Join(names, ", ")),
+		Title:   pm.name() + " install",
+		Summary: summary,
+		Describe: func() string {
+			summaryMu.Lock()
+			defer summaryMu.Unlock()
+			return currentSummary
+		},
 		RequiresSudo: m.rt.NeedsSudo(),
 		Apply: func(ctx context.Context, dryRun bool) (boot.Result, error) {
 			m.pkgMu.Lock()
@@ -109,12 +123,21 @@ func (m *module) install(thread *starlark.Thread, b *starlark.Builtin, args star
 				return boot.ResultSkip, nil
 			}
 			if dryRun {
+				setSummary(fmt.Sprintf("install packages with %s: would install %s", pm.name(), strings.Join(missing, ", ")))
 				return boot.ResultChange, nil
 			}
+			setSummary(fmt.Sprintf("install packages with %s: %s", pm.name(), strings.Join(missing, ", ")))
 			return boot.ResultChange, pm.install(ctx, missing)
 		},
 	})
 	return starlark.None, nil
+}
+
+func packageCount(n int) string {
+	if n == 1 {
+		return "1 package"
+	}
+	return fmt.Sprintf("%d packages", n)
 }
 
 func (m *module) update(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
