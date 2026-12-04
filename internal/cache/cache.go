@@ -12,8 +12,8 @@ import (
 
 // Store is a byte-valued cache with expiration based on last access.
 type Store interface {
-	// Get retrieves a value and refreshes its expiration. A missing or expired
-	// key returns (nil, nil).
+	// Get retrieves a value and refreshes its expiration.
+	// A missing or expired key returns (nil, nil).
 	Get(key string) ([]byte, error)
 	// Set stores a value and refreshes its expiration.
 	Set(key string, value []byte) error
@@ -27,11 +27,16 @@ type entry struct {
 }
 
 func evictPeriodically(ctx context.Context, ttl time.Duration, evict func()) {
+	if ctx.Err() != nil {
+		return
+	}
 	// Keep short or nonpositive TTLs from spinning the cleanup loop.
 	interval := min(max(ttl/2, time.Millisecond), 24*time.Hour)
-	for ctx.Err() == nil {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
 		select {
-		case <-time.After(interval):
+		case <-ticker.C:
 			evict()
 		case <-ctx.Done():
 			return

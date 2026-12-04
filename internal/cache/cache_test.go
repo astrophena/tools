@@ -9,12 +9,54 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
 func TestMemStore(t *testing.T) {
 	t.Parallel()
 	testStore(t, NewMem(t.Context(), time.Hour))
+}
+
+func TestMemTTL(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const ttl = 100 * time.Millisecond
+		m := NewMem(t.Context(), ttl)
+		want := []byte("value")
+
+		if err := m.Set("k", want); err != nil {
+			t.Fatal(err)
+		}
+
+		// Reading refreshes expiration so the key survives past the initial TTL.
+		time.Sleep(ttl / 2)
+		got, err := m.Get("k")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Get before expiry = %q, want %q", got, want)
+		}
+
+		time.Sleep(ttl / 2)
+		got, err = m.Get("k")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("Get after refresh = %q, want %q", got, want)
+		}
+
+		time.Sleep(ttl + 20*time.Millisecond)
+		got, err = m.Get("k")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != nil {
+			t.Fatalf("Get after expiry = %q, want nil", got)
+		}
+	})
 }
 
 func TestJSONFile(t *testing.T) {

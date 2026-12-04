@@ -6,6 +6,7 @@ package cache
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"time"
 )
@@ -18,14 +19,14 @@ type Mem struct {
 	cache map[string]entry
 }
 
-// NewMem creates a cache with the given TTL. The context controls the
-// lifetime of its background eviction loop.
+// NewMem creates a cache with the given TTL.
+// The context controls the lifetime of its background eviction loop.
 func NewMem(ctx context.Context, ttl time.Duration) *Mem {
-	s := &Mem{
+	m := &Mem{
 		ttl: ttl,
 	}
-	go evictPeriodically(ctx, ttl, s.evictExpired)
-	return s
+	go evictPeriodically(ctx, ttl, m.evictExpired)
+	return m
 }
 
 func (m *Mem) evictExpired() {
@@ -56,7 +57,7 @@ func (m *Mem) Get(key string) ([]byte, error) {
 
 	e.LastAccessed = time.Now()
 	m.cache[key] = e
-	return append([]byte(nil), e.Value...), nil
+	return slices.Clone(e.Value), nil
 }
 
 // Set stores a copy of value and refreshes its expiration.
@@ -68,7 +69,7 @@ func (m *Mem) Set(key string, value []byte) error {
 		m.cache = make(map[string]entry)
 	}
 	m.cache[key] = entry{
-		Value:        append([]byte(nil), value...),
+		Value:        slices.Clone(value),
 		LastAccessed: time.Now(),
 	}
 	return nil

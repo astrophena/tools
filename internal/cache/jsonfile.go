@@ -74,8 +74,8 @@ type persistedStats struct {
 	CleanupDeletes uint64 `json:"cleanup_deletes"`
 }
 
-// NewJSONFile opens or creates a cache file. The context controls the
-// lifetime of its background eviction loop.
+// NewJSONFile opens or creates a cache file.
+// The context controls the lifetime of its background eviction loop.
 func NewJSONFile(ctx context.Context, path string, ttl time.Duration) (*JSONFile, error) {
 	f, err := jsonfile.Load[jsonStore](path)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -85,21 +85,21 @@ func NewJSONFile(ctx context.Context, path string, ttl time.Duration) (*JSONFile
 		return nil, err
 	}
 
-	s := &JSONFile{
+	jf := &JSONFile{
 		path:        path,
 		metricsPath: path + ".metrics.json",
 		f:           f,
 		ttl:         ttl,
 	}
-	if persisted, err := loadPersistedStats(s.metricsPath); err == nil {
-		s.persisted = persisted
+	if persisted, err := loadPersistedStats(jf.metricsPath); err == nil {
+		jf.persisted = persisted
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
 	}
-	s.evictExpired()
-	go evictPeriodically(ctx, ttl, s.evictExpired)
+	jf.evictExpired()
+	go evictPeriodically(ctx, ttl, jf.evictExpired)
 
-	return s, nil
+	return jf, nil
 }
 
 func (jf *JSONFile) evictExpired() {
