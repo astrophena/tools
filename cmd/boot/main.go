@@ -19,13 +19,13 @@ import (
 	"go.astrophena.name/base/cli"
 	"go.astrophena.name/base/filelock"
 	boot "go.astrophena.name/tools/cmd/boot/internal"
-	"go.astrophena.name/tools/cmd/boot/internal/consent"
 	"go.astrophena.name/tools/cmd/boot/internal/env"
 	"go.astrophena.name/tools/cmd/boot/internal/fetch"
 	"go.astrophena.name/tools/cmd/boot/internal/flatpak"
 	"go.astrophena.name/tools/cmd/boot/internal/fs"
 	"go.astrophena.name/tools/cmd/boot/internal/git"
 	"go.astrophena.name/tools/cmd/boot/internal/golang"
+	"go.astrophena.name/tools/cmd/boot/internal/news"
 	"go.astrophena.name/tools/cmd/boot/internal/packages"
 	"go.astrophena.name/tools/cmd/boot/internal/program"
 	"go.astrophena.name/tools/cmd/boot/internal/rescue"
@@ -104,7 +104,7 @@ func (a *app) Run(ctx context.Context) (err error) {
 	}
 	opts := boot.RunOptions{
 		FailFast:    a.failFast,
-		Interactive: interactive(env),
+		Interactive: interactive(env) && !a.json,
 		Concurrency: a.concurrency,
 		Color:       env.Getenv("NO_COLOR") == "",
 		Verbose:     a.verbose,
@@ -202,11 +202,11 @@ func (a *app) engine(cliEnv *cli.Env) (*boot.Engine, error) {
 		Runtime: rt,
 		Entry:   a.entry,
 		Modules: []*starlarkstruct.Module{
-			consent.Module(rt),
 			env.Module(rt),
 			fetch.Module(rt),
 			flatpak.Module(rt),
 			fs.Module(rt),
+			news.Module(rt),
 			packages.Module(rt),
 			packages.PacmanModule(rt),
 			program.Module(rt),

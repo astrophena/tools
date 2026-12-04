@@ -4,7 +4,7 @@
 
 //go:build !unix
 
-package consent
+package news
 
 // Read checks for cancellation before reading. A pending read must finish
 // before the prompt can report cancellation.

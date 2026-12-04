@@ -4,7 +4,7 @@
 
 //go:build unix
 
-package consent
+package news
 
 import (
 	"context"
@@ -32,14 +32,18 @@ func TestAskCanceledWhileWaitingForInput(t *testing.T) {
 
 	// Unblock the read if it fails to respond to the deadline.
 	watchdog := time.AfterFunc(5*time.Second, func() { w.Close() })
-	_, err = ask(ctx, &boot.Runtime{
+	_, err = askUnread(ctx, &boot.Runtime{
 		Stdin:  r,
 		Stdout: io.Discard,
-	}, "Proceed?", false)
+	}, "Arch Linux", []item{{
+		id:    "1",
+		title: "Example news",
+		link:  "https://archlinux.org/news/example/",
+	}})
 	if !watchdog.Stop() {
 		t.Fatal("prompt waited for the input pipe to close")
 	}
 	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("ask() error = %v, want %v", err, context.DeadlineExceeded)
+		t.Fatalf("askUnread() error = %v, want %v", err, context.DeadlineExceeded)
 	}
 }

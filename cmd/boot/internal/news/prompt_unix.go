@@ -4,7 +4,7 @@
 
 //go:build unix
 
-package consent
+package news
 
 import "golang.org/x/sys/unix"
 

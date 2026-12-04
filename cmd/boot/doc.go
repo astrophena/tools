@@ -29,8 +29,9 @@ use module functions inside tasks to create actions:
 Tasks can declare dependencies and tags. Use -only, -skip, and -tag to select
 tasks. See [cmd/boot/modules.md] for built-in functions and modules.
 
-Use consent.require in a task to ask before applying later actions. Apply holds
-a lock so two runs of the same recipe cannot overlap.
+Use news.require in a task to review unread RSS or Atom feed items before
+applying later actions.
+Apply holds a lock so two runs of the same recipe cannot overlap.
 
 # Configuration
 

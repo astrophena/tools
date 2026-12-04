@@ -51,8 +51,8 @@ type Action struct {
 	// Describe can refine Summary after probing the host.
 	Describe func() string
 	Apply    func(context.Context, bool) (Result, error)
-	// IsConsent runs the action during preparation in interactive apply mode.
-	IsConsent bool
+	// Interactive runs the action during preparation in interactive apply mode.
+	Interactive bool
 	// RequiresSudo marks an action as needing sudo during apply.
 	RequiresSudo bool
 	// Concurrent permits parallel execution with adjacent concurrent actions.
@@ -279,19 +279,18 @@ func (r *taskRun) prepare(ctx context.Context, opts RunOptions, warnings *warnin
 		return
 	}
 
-	// Ask for consent before sudo prompting and parallel execution.
+	// Run interactive actions before sudo prompting and parallel execution.
 	pending := actions[:0]
 	for i := range actions {
 		if ctx.Err() != nil {
 			return
 		}
-		if !actions[i].IsConsent {
+		if !actions[i].Interactive {
 			pending = append(pending, actions[i])
 			continue
 		}
 		result := r.runAction(ctx, &actions[i], false, warnings)
 		r.actions = append(r.actions, result)
-		r.consentCount++
 		switch {
 		case result.err != nil:
 			r.status = taskPrepareFailed

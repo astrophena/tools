@@ -42,10 +42,7 @@ func printJSON(w io.Writer, runs []taskRun, s summary, warnings []warning, dryRu
 	}
 	for i := range runs {
 		r := &runs[i]
-		for j, action := range r.actions {
-			if j < r.consentCount && action.err == nil {
-				continue
-			}
+		for _, action := range r.actions {
 			item := jsonAction{
 				TaskID:   r.task.id,
 				TaskName: r.task.name,

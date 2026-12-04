@@ -18,15 +18,12 @@ type actionResult struct {
 }
 
 type taskRun struct {
-	task         *task
-	prepared     []Action
-	status       taskStatus
-	err          error
-	actions      []actionResult
-	consentCount int
+	task     *task
+	prepared []Action
+	status   taskStatus
+	err      error
+	actions  []actionResult
 }
-
-func (r *taskRun) executionActions() []actionResult { return r.actions[r.consentCount:] }
 
 type taskStatus int
 
@@ -100,7 +97,7 @@ func execute(ctx context.Context, runs []taskRun, opts RunOptions, warnings *war
 			continue
 		}
 		r.status = taskSucceeded
-		if slices.ContainsFunc(r.executionActions(), func(a actionResult) bool { return a.err != nil }) {
+		if slices.ContainsFunc(r.actions, func(a actionResult) bool { return a.err != nil }) {
 			r.status = taskFailed
 			stopping = stopping || opts.FailFast && !r.task.continueOnError
 		}

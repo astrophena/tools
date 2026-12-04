@@ -18,7 +18,7 @@ and makes the change during apply. It returns:
 
 - `ResultSkip` if the host already matches;
 - `ResultChange` if it changed the host or would change it;
-- `ResultStop` to stop later actions during apply, as `consent.require` does.
+- `ResultStop` to stop later actions during apply, as `news.require` does.
 
 Use `Warn` to add a non-fatal message to the run's final report.
 

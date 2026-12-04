@@ -18,12 +18,6 @@ directory.
   task IDs; `requires_sudo` prepares sudo before apply; `continue_on_error`
   prevents its failures from stopping a fail-fast run.
 
-## `consent`
-
-- `consent.require(message, default=False)` asks before later actions in the
-  task run. Planning reports the prompt; a refusal or non-interactive apply
-  skips the remaining actions. `default` controls an empty answer.
-
 ## `env`
 
 - `env.command_exists(name)` reports whether `name` is in `PATH`.
@@ -62,6 +56,16 @@ directory.
 
 - `flatpak.update()` updates installed applications when updates are available.
   It skips hosts without Flatpak.
+
+## `news`
+
+- `news.require(url, name="")` checks an RSS, Atom, or JSON feed and stores
+  read item IDs in `$XDG_STATE_HOME/boot/news.json`
+  (or `~/.local/state/boot/news.json`).
+  Planning warns on unread items.
+  Interactive apply displays unread titles and links and asks to mark them read;
+  declining or running non-interactively skips later actions in the task.
+  `name` overrides the feed title in output.
 
 ## `pkg`
 

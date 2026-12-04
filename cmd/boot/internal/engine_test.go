@@ -236,7 +236,7 @@ func TestApplyFailFastPreservesContinueOnError(t *testing.T) {
 	assertContains(t, out.String(), "1 failure", "output")
 }
 
-func TestApplyConsentErrorDoesNotRunTask(t *testing.T) {
+func TestApplyInteractiveErrorDoesNotRunTask(t *testing.T) {
 	var (
 		prompts                               int
 		ranTask, ranDependent, ranIndependent bool
@@ -250,11 +250,11 @@ func TestApplyConsentErrorDoesNotRunTask(t *testing.T) {
 		}
 	}
 	guarded := testTask("guarded", Action{
-		Summary:   "request consent",
-		IsConsent: true,
+		Summary:     "check news",
+		Interactive: true,
 		Apply: func(context.Context, bool) (Result, error) {
 			prompts++
-			return "", errors.New("consent unavailable")
+			return "", errors.New("feed unavailable")
 		},
 	}, mark(&ranTask))
 	guarded.continueOnError = true
@@ -271,13 +271,13 @@ func TestApplyConsentErrorDoesNotRunTask(t *testing.T) {
 		FailFast:    true,
 		JSON:        true,
 	}); err == nil {
-		t.Fatal("Run succeeded, want consent failure")
+		t.Fatal("Run succeeded, want interactive action failure")
 	}
 	if prompts != 1 || ranTask || ranDependent || !ranIndependent {
 		t.Fatalf("prompts = %d, ran guarded = %t, dependent = %t, independent = %t",
 			prompts, ranTask, ranDependent, ranIndependent)
 	}
-	assertContains(t, out.String(), "consent unavailable", "JSON report")
+	assertContains(t, out.String(), "feed unavailable", "JSON report")
 	assertContains(t, out.String(), "dependency guarded failed", "JSON report")
 }
 
