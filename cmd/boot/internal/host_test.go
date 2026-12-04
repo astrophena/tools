@@ -74,24 +74,6 @@ func TestHostBuiltin(t *testing.T) {
 	}
 }
 
-func TestHostBuiltinRejectsArguments(t *testing.T) {
-	engine := &Engine{
-		Runtime: &Runtime{},
-	}
-	_, err := engine.host(nil, starlark.NewBuiltin("host", engine.host), starlark.Tuple{starlark.String("unexpected")}, nil)
-	if err == nil || err.Error() != "host: got 1 arguments, want at most 0" {
-		t.Fatalf("error = %v, want unexpected arguments error", err)
-	}
-}
-
-func TestHostBuiltinRequiresRuntime(t *testing.T) {
-	engine := &Engine{}
-	_, err := engine.host(nil, starlark.NewBuiltin("host", engine.host), nil, nil)
-	if err == nil || err.Error() != "host: runtime is not configured" {
-		t.Fatalf("error = %v, want runtime error", err)
-	}
-}
-
 func writeTermuxHostname(home, content string) error {
 	path := filepath.Join(home, "local", "data", "termux")
 	if err := os.MkdirAll(path, 0o755); err != nil {

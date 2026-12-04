@@ -58,20 +58,15 @@ func (h *TaskHarness) EmitOne(name string, fn BuiltinFunc, args starlark.Tuple, 
 	return h.Actions[0]
 }
 
-func writeCommand(t *testing.T, dir, name, content string) {
-	t.Helper()
-	if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o755); err != nil {
-		t.Fatal(err)
-	}
-}
-
 // Commands installs executable scripts in a temporary directory and prepends
 // it to PATH for the duration of the test.
 func Commands(t *testing.T, scripts map[string]string) string {
 	t.Helper()
 	dir := t.TempDir()
 	for _, name := range slices.Sorted(maps.Keys(scripts)) {
-		writeCommand(t, dir, name, scripts[name])
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(scripts[name]), 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	return dir
@@ -104,7 +99,7 @@ func RunGit(t *testing.T, dir string, args ...string) {
 // RunGitOutput runs git in dir and returns its combined output.
 func RunGitOutput(t *testing.T, dir string, args ...string) string {
 	t.Helper()
-	cmd := exec.Command("git", args...)
+	cmd := exec.CommandContext(t.Context(), "git", args...)
 	cmd.Dir = dir
 	out, err := cmd.CombinedOutput()
 	if err != nil {

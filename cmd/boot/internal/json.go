@@ -9,10 +9,9 @@ import (
 	"io"
 )
 
-// jsonRun is written after all results have been collected.
 type jsonRun struct {
 	DryRun   bool         `json:"dry_run"`
-	Summary  Summary      `json:"summary"`
+	Summary  summary      `json:"summary"`
 	Actions  []jsonAction `json:"actions"`
 	Warnings []warning    `json:"warnings,omitempty"`
 }
@@ -25,18 +24,18 @@ type jsonAction struct {
 	Error    string `json:"error,omitempty"`
 }
 
-func printJSON(w io.Writer, runs []taskRun, summary Summary, warnings []warning, dryRun bool) error {
+func printJSON(w io.Writer, runs []taskRun, s summary, warnings []warning, dryRun bool) error {
 	report := jsonRun{
 		DryRun:   dryRun,
-		Summary:  summary,
+		Summary:  s,
 		Warnings: warnings,
 	}
 	for i := range runs {
 		r := &runs[i]
 		if r.err != nil {
 			report.Actions = append(report.Actions, jsonAction{
-				TaskID:   r.task.ID,
-				TaskName: r.task.Name,
+				TaskID:   r.task.id,
+				TaskName: r.task.name,
 				Error:    r.err.Error(),
 			})
 		}
@@ -48,8 +47,8 @@ func printJSON(w io.Writer, runs []taskRun, summary Summary, warnings []warning,
 				continue
 			}
 			item := jsonAction{
-				TaskID:   r.task.ID,
-				TaskName: r.task.Name,
+				TaskID:   r.task.id,
+				TaskName: r.task.name,
 				Summary:  action.description,
 				Result:   action.result,
 			}

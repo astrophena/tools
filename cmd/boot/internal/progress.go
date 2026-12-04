@@ -5,11 +5,11 @@
 package internal
 
 import (
+	"cmp"
 	"fmt"
 	"io"
 	"slices"
 	"sync"
-	"unicode/utf8"
 
 	"go.astrophena.name/base/cli/progressbar"
 )
@@ -45,8 +45,9 @@ func (p *runProgress) finishAction(action *Action) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	i := slices.Index(p.running, action)
-	p.running = slices.Delete(p.running, i, i+1)
+	if i := slices.Index(p.running, action); i >= 0 {
+		p.running = slices.Delete(p.running, i, i+1)
+	}
 	p.updateTitle()
 }
 
@@ -58,16 +59,13 @@ func (p *runProgress) updateTitle() {
 	}
 
 	action := p.running[0]
-	title := action.Title
-	if title == "" {
-		title = action.Summary
-	}
+	title := cmp.Or(action.Title, action.Summary)
 	if n > 1 {
 		title = fmt.Sprintf("(+%d) %s", n-1, title)
 	}
 	const maxTitleRunes = 28
-	if utf8.RuneCountInString(title) > maxTitleRunes {
-		title = fmt.Sprintf("%.*s…", maxTitleRunes-1, title)
+	if runes := []rune(title); len(runes) > maxTitleRunes {
+		title = string(runes[:maxTitleRunes-1]) + "…"
 	}
 	p.bar.SetTitle(title)
 }

@@ -13,13 +13,13 @@ import (
 	"go.starlark.net/starlark"
 )
 
-// Selected returns matching tasks in dependency order. It rejects selections
+// selected returns matching tasks in dependency order. It rejects selections
 // that omit a selected task's dependencies.
-func (e *Engine) Selected(selection Selection) ([]*Task, error) {
-	tasks := slices.Clone(e.Tasks)
-	taskIDs := make(map[string]bool)
-	for _, task := range tasks {
-		taskIDs[task.ID] = true
+func (e *Engine) selected(selection Selection) ([]*task, error) {
+	tasks := slices.Clone(e.tasks)
+	taskIDs := make(map[string]bool, len(tasks))
+	for _, t := range tasks {
+		taskIDs[t.id] = true
 	}
 	var unknown []string
 	for _, id := range append(slices.Clone(selection.Only), selection.Skip...) {
@@ -33,18 +33,18 @@ func (e *Engine) Selected(selection Selection) ([]*Task, error) {
 		return nil, fmt.Errorf("unknown task id(s): %s", strings.Join(unknown, ", "))
 	}
 	if len(selection.Only) > 0 {
-		tasks = slices.DeleteFunc(tasks, func(task *Task) bool {
-			return !slices.Contains(selection.Only, task.ID)
+		tasks = slices.DeleteFunc(tasks, func(t *task) bool {
+			return !slices.Contains(selection.Only, t.id)
 		})
 	}
 	if len(selection.Skip) > 0 {
-		tasks = slices.DeleteFunc(tasks, func(task *Task) bool {
-			return slices.Contains(selection.Skip, task.ID)
+		tasks = slices.DeleteFunc(tasks, func(t *task) bool {
+			return slices.Contains(selection.Skip, t.id)
 		})
 	}
 	if len(selection.Tags) > 0 {
-		tasks = slices.DeleteFunc(tasks, func(task *Task) bool {
-			return !task.hasAnyTag(selection.Tags)
+		tasks = slices.DeleteFunc(tasks, func(t *task) bool {
+			return !t.hasAnyTag(selection.Tags)
 		})
 	}
 	if len(tasks) == 0 {
@@ -53,26 +53,26 @@ func (e *Engine) Selected(selection Selection) ([]*Task, error) {
 	if err := validateSelectedDependencies(tasks); err != nil {
 		return nil, err
 	}
-	return SortTasks(tasks)
+	return sortTasks(tasks)
 }
 
-func validateSelectedDependencies(tasks []*Task) error {
-	selected := make(map[string]bool)
-	for _, task := range tasks {
-		selected[task.ID] = true
+func validateSelectedDependencies(tasks []*task) error {
+	selected := make(map[string]bool, len(tasks))
+	for _, t := range tasks {
+		selected[t.id] = true
 	}
 	missingByTask := make(map[string][]string)
-	for _, task := range tasks {
-		for _, dep := range task.DependsOn {
+	for _, t := range tasks {
+		for _, dep := range t.dependsOn {
 			if !selected[dep] {
-				missingByTask[task.ID] = append(missingByTask[task.ID], dep)
+				missingByTask[t.id] = append(missingByTask[t.id], dep)
 			}
 		}
 	}
 	if len(missingByTask) == 0 {
 		return nil
 	}
-	var parts []string
+	parts := make([]string, 0, len(missingByTask))
 	for taskID, deps := range missingByTask {
 		slices.Sort(deps)
 		deps = slices.Compact(deps)
@@ -82,34 +82,34 @@ func validateSelectedDependencies(tasks []*Task) error {
 	return fmt.Errorf("selected task dependencies are incomplete: %s", strings.Join(parts, "; "))
 }
 
-// SortTasks orders tasks after their dependencies, retaining recipe order among
+// sortTasks orders tasks after their dependencies, retaining recipe order among
 // tasks with no dependencies.
-func SortTasks(tasks []*Task) ([]*Task, error) {
+func sortTasks(tasks []*task) ([]*task, error) {
 	inDegree := make(map[string]int, len(tasks))
-	graph := make(map[string][]*Task)
-	for _, task := range tasks {
-		inDegree[task.ID] = 0
+	graph := make(map[string][]*task, len(tasks))
+	for _, t := range tasks {
+		inDegree[t.id] = 0
 	}
-	for _, task := range tasks {
-		for _, dep := range task.DependsOn {
+	for _, t := range tasks {
+		for _, dep := range t.dependsOn {
 			if _, ok := inDegree[dep]; ok {
-				graph[dep] = append(graph[dep], task)
-				inDegree[task.ID]++
+				graph[dep] = append(graph[dep], t)
+				inDegree[t.id]++
 			}
 		}
 	}
 
-	var ready []*Task
-	for _, task := range tasks {
-		if inDegree[task.ID] == 0 {
-			ready = append(ready, task)
+	ready := make([]*task, 0, len(tasks))
+	for _, t := range tasks {
+		if inDegree[t.id] == 0 {
+			ready = append(ready, t)
 		}
 	}
 
 	for i := 0; i < len(ready); i++ {
-		for _, next := range graph[ready[i].ID] {
-			inDegree[next.ID]--
-			if inDegree[next.ID] == 0 {
+		for _, next := range graph[ready[i].id] {
+			inDegree[next.id]--
+			if inDegree[next.id] == 0 {
 				ready = append(ready, next)
 			}
 		}
@@ -120,9 +120,9 @@ func SortTasks(tasks []*Task) ([]*Task, error) {
 	return ready, nil
 }
 
-func (task *Task) hasAnyTag(tags []string) bool {
+func (t *task) hasAnyTag(tags []string) bool {
 	for _, tag := range tags {
-		if slices.Contains(task.Tags, tag) {
+		if slices.Contains(t.tags, tag) {
 			return true
 		}
 	}
@@ -139,7 +139,7 @@ func (e *Engine) starlarkTask(_ *starlark.Thread, b *starlark.Builtin, args star
 		continueOnError bool
 		requiresSudo    bool
 		run             starlark.Callable
-		when            bool = true
+		when            = true
 	)
 	if err := starlark.UnpackArgs(
 		b.Name(), args, kwargs,
@@ -160,44 +160,43 @@ func (e *Engine) starlarkTask(_ *starlark.Thread, b *starlark.Builtin, args star
 	if id == "" {
 		return nil, fmt.Errorf("%s: id cannot be empty", b.Name())
 	}
-	if run == nil {
-		return nil, fmt.Errorf("%s: run is required", b.Name())
+
+	tagStrings, err := unpackStrings(b.Name(), "tags", tags)
+	if err != nil {
+		return nil, err
+	}
+	depsStrings, err := unpackStrings(b.Name(), "depends_on", dependsOn)
+	if err != nil {
+		return nil, err
 	}
 
-	var tagStrings []string
-	if tags != nil {
-		for i := range tags.Len() {
-			tag, ok := starlark.AsString(tags.Index(i))
-			if !ok {
-				return nil, fmt.Errorf("%s: tags[%d] is not a string", b.Name(), i)
-			}
-			tagStrings = append(tagStrings, tag)
-		}
-	}
-
-	var depsStrings []string
-	if dependsOn != nil {
-		for i := range dependsOn.Len() {
-			dep, ok := starlark.AsString(dependsOn.Index(i))
-			if !ok {
-				return nil, fmt.Errorf("%s: depends_on[%d] is not a string", b.Name(), i)
-			}
-			depsStrings = append(depsStrings, dep)
-		}
-	}
-
-	if slices.ContainsFunc(e.Tasks, func(task *Task) bool { return task.ID == id }) {
+	if slices.ContainsFunc(e.tasks, func(t *task) bool { return t.id == id }) {
 		return nil, fmt.Errorf("%s: duplicate task id %q", b.Name(), id)
 	}
 
-	e.Tasks = append(e.Tasks, &Task{
-		ID:              id,
-		Name:            name,
-		Tags:            tagStrings,
-		DependsOn:       depsStrings,
-		ContinueOnError: continueOnError,
-		RequiresSudo:    requiresSudo,
-		Run:             run,
+	e.tasks = append(e.tasks, &task{
+		id:              id,
+		name:            name,
+		tags:            tagStrings,
+		dependsOn:       depsStrings,
+		continueOnError: continueOnError,
+		requiresSudo:    requiresSudo,
+		run:             run,
 	})
 	return starlark.None, nil
+}
+
+func unpackStrings(builtin, field string, list *starlark.List) ([]string, error) {
+	if list == nil {
+		return nil, nil
+	}
+	out := make([]string, 0, list.Len())
+	for i := range list.Len() {
+		s, ok := starlark.AsString(list.Index(i))
+		if !ok {
+			return nil, fmt.Errorf("%s: %s[%d] is not a string", builtin, field, i)
+		}
+		out = append(out, s)
+	}
+	return out, nil
 }

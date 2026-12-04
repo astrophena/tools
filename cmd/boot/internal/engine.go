@@ -6,6 +6,7 @@
 package internal
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -26,18 +27,17 @@ type Engine struct {
 	Entry   string
 	Modules []*starlarkstruct.Module
 
-	Tasks []*Task
+	tasks []*task
 }
 
-// Task is a recipe-defined unit of work.
-type Task struct {
-	ID              string
-	Name            string
-	Tags            []string
-	DependsOn       []string
-	ContinueOnError bool
-	RequiresSudo    bool
-	Run             starlark.Callable
+type task struct {
+	id              string
+	name            string
+	tags            []string
+	dependsOn       []string
+	continueOnError bool
+	requiresSudo    bool
+	run             starlark.Callable
 }
 
 // Action brings the host toward a task's requested state. Apply may probe the
@@ -98,8 +98,7 @@ type RunOptions struct {
 	JSON        bool
 }
 
-// Summary describes the outcome of a run.
-type Summary struct {
+type summary struct {
 	Tasks    int `json:"tasks"`
 	Actions  int `json:"actions"`
 	Changed  int `json:"changed"`
@@ -142,22 +141,19 @@ func fail(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs [
 	if err := starlark.UnpackArgs(b.Name(), args, kwargs, "message", &message); err != nil {
 		return nil, err
 	}
-	if message == "" {
-		return nil, errors.New("failed")
-	}
-	return nil, errors.New(message)
+	return nil, errors.New(cmp.Or(message, "failed"))
 }
 
 // List writes selected task metadata.
 func (e *Engine) List(w io.Writer, selection Selection) error {
-	tasks, err := e.Selected(selection)
+	tasks, err := e.selected(selection)
 	if err != nil {
 		return err
 	}
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(tw, "ID\tNAME\tTAGS")
-	for _, task := range tasks {
-		fmt.Fprintf(tw, "%s\t%s\t%s\n", task.ID, task.Name, strings.Join(task.Tags, ","))
+	for _, t := range tasks {
+		fmt.Fprintf(tw, "%s\t%s\t%s\n", t.id, t.name, strings.Join(t.tags, ","))
 	}
 	return tw.Flush()
 }
@@ -177,13 +173,13 @@ func (e *Engine) Run(ctx context.Context, w io.Writer, selection Selection, opts
 		}
 	}
 
-	tasks, err := e.Selected(selection)
+	tasks, err := e.selected(selection)
 	if err != nil {
 		return err
 	}
 	runs := make([]taskRun, len(tasks))
-	for i, task := range tasks {
-		runs[i].task = task
+	for i, t := range tasks {
+		runs[i].task = t
 	}
 
 	warnings := &warningCollector{}
@@ -215,30 +211,33 @@ func (e *Engine) Run(ctx context.Context, w io.Writer, selection Selection, opts
 		return err
 	}
 
-	summary := summarize(runs)
+	s := summarize(runs)
 	if progress != nil {
-		progress.bar.Stop(summary.Failed > 0)
+		progress.bar.Stop(s.Failed > 0)
 	}
 	collectedWarnings := warnings.all()
-	summary.Warnings = len(collectedWarnings)
+	s.Warnings = len(collectedWarnings)
 	if opts.JSON {
-		err = printJSON(w, runs, summary, collectedWarnings, opts.DryRun)
+		if err := printJSON(w, runs, s, collectedWarnings, opts.DryRun); err != nil {
+			return err
+		}
 	} else {
+		p := printer{
+			w:     w,
+			color: e.Runtime == nil || e.Runtime.Color,
+		}
 		if opts.DryRun {
-			e.printPlan(w, runs, opts.Verbose)
+			p.plan(runs, opts.Verbose)
 		} else if opts.Verbose {
-			e.printVerbose(w, runs)
+			p.verbose(runs)
 		}
-		e.printSummary(w, summary, opts.DryRun)
-		e.printWarnings(w, collectedWarnings)
+		p.summary(s, opts.DryRun)
+		p.warnings(collectedWarnings)
 		if !opts.DryRun {
-			e.printFailures(w, runs, summary.Failed)
+			p.failures(runs, s.Failed)
 		}
 	}
-	if err != nil {
-		return err
-	}
-	if summary.Failed > 0 {
+	if s.Failed > 0 {
 		return errors.New("one or more tasks failed")
 	}
 	return nil
@@ -251,7 +250,7 @@ func prepare(ctx context.Context, runs []taskRun, opts RunOptions, warnings *war
 		}
 		r := &runs[i]
 		r.prepare(ctx, opts, warnings)
-		if r.status == taskPrepareFailed && opts.FailFast && !r.task.ContinueOnError {
+		if r.status == taskPrepareFailed && opts.FailFast && !r.task.continueOnError {
 			return false
 		}
 	}
@@ -259,14 +258,14 @@ func prepare(ctx context.Context, runs []taskRun, opts RunOptions, warnings *war
 }
 
 func (r *taskRun) prepare(ctx context.Context, opts RunOptions, warnings *warningCollector) {
-	task := r.task
+	t := r.task
 	var actions []Action
 	thread := &starlark.Thread{
-		Name: "boot:" + task.ID,
+		Name: "boot:" + t.id,
 	}
 	CollectActions(thread, &actions)
 	stop := context.AfterFunc(ctx, func() { thread.Cancel(ctx.Err().Error()) })
-	_, err := starlark.Call(thread, task.Run, nil, nil)
+	_, err := starlark.Call(thread, t.run, nil, nil)
 	stop()
 	if err != nil {
 		r.err = err
@@ -282,15 +281,15 @@ func (r *taskRun) prepare(ctx context.Context, opts RunOptions, warnings *warnin
 
 	// Ask for consent before sudo prompting and parallel execution.
 	pending := actions[:0]
-	for _, action := range actions {
+	for i := range actions {
 		if ctx.Err() != nil {
 			return
 		}
-		if !action.IsConsent {
-			pending = append(pending, action)
+		if !actions[i].IsConsent {
+			pending = append(pending, actions[i])
 			continue
 		}
-		result := r.runAction(ctx, action, false, warnings)
+		result := r.runAction(ctx, &actions[i], false, warnings)
 		r.actions = append(r.actions, result)
 		r.consentCount++
 		switch {
@@ -306,8 +305,8 @@ func (r *taskRun) prepare(ctx context.Context, opts RunOptions, warnings *warnin
 	r.prepared = pending
 }
 
-func summarize(runs []taskRun) Summary {
-	s := Summary{
+func summarize(runs []taskRun) summary {
+	s := summary{
 		Tasks: len(runs),
 	}
 	for i := range runs {

@@ -44,18 +44,17 @@ type warningCollector struct {
 	warnings []warning
 }
 
-func (c *warningCollector) run(ctx context.Context, task *Task, action Action, dryRun bool) (Result, error) {
-	ctx = WithWarningSink(ctx, func(message string) {
+func (c *warningCollector) context(ctx context.Context, t *task, action *Action) context.Context {
+	return WithWarningSink(ctx, func(message string) {
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		c.warnings = append(c.warnings, warning{
-			TaskID:   task.ID,
-			TaskName: task.Name,
+			TaskID:   t.id,
+			TaskName: t.name,
 			Action:   action.description(),
 			Message:  message,
 		})
 	})
-	return action.Apply(ctx, dryRun)
 }
 
 func (c *warningCollector) all() []warning {
@@ -63,13 +62,11 @@ func (c *warningCollector) all() []warning {
 	defer c.mu.Unlock()
 	warnings := slices.Clone(c.warnings)
 	slices.SortStableFunc(warnings, func(a, b warning) int {
-		if n := cmp.Compare(a.TaskID, b.TaskID); n != 0 {
-			return n
-		}
-		if n := cmp.Compare(a.Action, b.Action); n != 0 {
-			return n
-		}
-		return cmp.Compare(a.Message, b.Message)
+		return cmp.Or(
+			cmp.Compare(a.TaskID, b.TaskID),
+			cmp.Compare(a.Action, b.Action),
+			cmp.Compare(a.Message, b.Message),
+		)
 	})
 	return warnings
 }

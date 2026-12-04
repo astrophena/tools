@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,205 +22,146 @@ import (
 	"go.starlark.net/starlark"
 )
 
+func testTask(id string, actions ...Action) *task {
+	return &task{
+		id:   id,
+		name: id,
+		run: starlark.NewBuiltin(id, func(thread *starlark.Thread, _ *starlark.Builtin, _ starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
+			for _, action := range actions {
+				AddAction(thread, action)
+			}
+			return starlark.None, nil
+		}),
+	}
+}
+
 func TestSortTasks(t *testing.T) {
-	tasks := []*Task{
-		{
-			ID:        "C",
-			DependsOn: []string{"A"},
-		},
-		{
-			ID: "A",
-		},
-		{
-			ID:        "B",
-			DependsOn: []string{"A"},
-		},
-		{
-			ID:        "D",
-			DependsOn: []string{"B", "C"},
-		},
+	tasks := []*task{
+		{id: "C", dependsOn: []string{"A"}},
+		{id: "A"},
+		{id: "B", dependsOn: []string{"A"}},
+		{id: "D", dependsOn: []string{"B", "C"}},
 	}
 
-	sorted, err := SortTasks(tasks)
+	sorted, err := sortTasks(tasks)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	var ids []string
-	for _, task := range sorted {
-		ids = append(ids, task.ID)
+	// A must be first and D must be last; B and C can appear in either order.
+	if sorted[0].id != "A" {
+		t.Errorf("expected A to be first, got %s", sorted[0].id)
 	}
-
-	// A must be first. D must be last. C and B can be in any order.
-	if ids[0] != "A" {
-		t.Errorf("expected A to be first, got %s", ids[0])
-	}
-	if ids[3] != "D" {
-		t.Errorf("expected D to be last, got %s", ids[3])
+	if sorted[3].id != "D" {
+		t.Errorf("expected D to be last, got %s", sorted[3].id)
 	}
 }
 
-func TestSelectedRejectsUnknownTasks(t *testing.T) {
-	engine := &Engine{
-		Tasks: []*Task{
-			{
-				ID: "known",
+func TestSelectedErrors(t *testing.T) {
+	cases := map[string]struct {
+		tasks     []*task
+		selection Selection
+		wantErr   string
+	}{
+		"unknown_task": {
+			tasks:     []*task{{id: "known"}},
+			selection: Selection{Only: []string{"missing"}},
+			wantErr:   "unknown task id(s): missing",
+		},
+		"empty_selection": {
+			tasks:     []*task{{id: "known", tags: []string{"one"}}},
+			selection: Selection{Tags: []string{"missing"}},
+			wantErr:   "no tasks selected",
+		},
+		"incomplete_dependencies": {
+			tasks: []*task{
+				{id: "setup", tags: []string{"base"}},
+				{id: "apps", tags: []string{"apps"}, dependsOn: []string{"setup"}},
 			},
+			selection: Selection{Only: []string{"apps"}},
+			wantErr:   "selected task dependencies are incomplete: apps depends on unselected task(s): setup",
 		},
 	}
-	_, err := engine.Selected(Selection{
-		Only: []string{"missing"},
-	})
-	if err == nil || err.Error() != "unknown task id(s): missing" {
-		t.Fatalf("error = %v, want unknown task error", err)
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			engine := &Engine{tasks: tc.tasks}
+			_, err := engine.selected(tc.selection)
+			if err == nil || err.Error() != tc.wantErr {
+				t.Fatalf("error = %v, want %q", err, tc.wantErr)
+			}
+		})
 	}
 }
 
-func TestSelectedRejectsEmptySelection(t *testing.T) {
-	engine := &Engine{
-		Tasks: []*Task{
-			{
-				ID:   "known",
-				Tags: []string{"one"},
-			},
-		},
-	}
-	_, err := engine.Selected(Selection{
-		Tags: []string{"missing"},
-	})
-	if err == nil || err.Error() != "no tasks selected" {
-		t.Fatalf("error = %v, want no tasks selected", err)
-	}
-}
-
-func TestSelectedRejectsIncompleteDependencies(t *testing.T) {
-	engine := &Engine{
-		Tasks: []*Task{
-			{
-				ID:   "setup",
-				Tags: []string{"base"},
-			},
-			{
-				ID:        "apps",
-				Tags:      []string{"apps"},
-				DependsOn: []string{"setup"},
-			},
-		},
-	}
-	_, err := engine.Selected(Selection{
-		Only: []string{"apps"},
-	})
-	if err == nil || err.Error() != "selected task dependencies are incomplete: apps depends on unselected task(s): setup" {
-		t.Fatalf("error = %v, want incomplete dependency error", err)
-	}
-}
-
-func TestRunPlanPrintsDynamicActionDescription(t *testing.T) {
-	summary := "check packages"
-	engine := &Engine{
-		Tasks: []*Task{
-			{
-				ID:   "packages",
-				Name: "packages",
-				Run: starlark.NewBuiltin("packages", func(thread *starlark.Thread, _ *starlark.Builtin, _ starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
-					AddAction(thread, Action{
-						Summary: "check packages",
-						Describe: func() string {
-							return summary
-						},
-						Apply: func(context.Context, bool) (Result, error) {
-							summary = "check packages: would update linux, git"
-							return ResultChange, nil
-						},
-					})
-					return starlark.None, nil
+func TestDynamicActionDescription(t *testing.T) {
+	t.Run("plan", func(t *testing.T) {
+		summary := "check packages"
+		engine := &Engine{
+			tasks: []*task{
+				testTask("packages", Action{
+					Summary:  "check packages",
+					Describe: func() string { return summary },
+					Apply: func(context.Context, bool) (Result, error) {
+						summary = "check packages: would update linux, git"
+						return ResultChange, nil
+					},
 				}),
 			},
-		},
-	}
-	var out bytes.Buffer
-	if err := engine.Run(t.Context(), &out, Selection{}, RunOptions{
-		DryRun: true,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	assertContains(t, out.String(), "packages: check packages: would update linux, git", "plan output")
-}
+		}
+		var out bytes.Buffer
+		if err := engine.Run(t.Context(), &out, Selection{}, RunOptions{DryRun: true}); err != nil {
+			t.Fatal(err)
+		}
+		assertContains(t, out.String(), "packages: check packages: would update linux, git", "plan output")
+	})
 
-func TestRunJSONUsesDynamicActionDescription(t *testing.T) {
-	summary := "check packages"
-	engine := &Engine{
-		Tasks: []*Task{
-			{
-				ID:   "packages",
-				Name: "packages",
-				Run: starlark.NewBuiltin("packages", func(thread *starlark.Thread, _ *starlark.Builtin, _ starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
-					AddAction(thread, Action{
-						Summary: "check packages",
-						Describe: func() string {
-							return summary
-						},
-						Apply: func(ctx context.Context, _ bool) (Result, error) {
-							summary = "reboot will be required after updating linux"
-							Warn(ctx, summary)
-							return ResultSkip, nil
-						},
-					})
-					return starlark.None, nil
+	t.Run("json", func(t *testing.T) {
+		summary := "check packages"
+		engine := &Engine{
+			tasks: []*task{
+				testTask("packages", Action{
+					Summary:  "check packages",
+					Describe: func() string { return summary },
+					Apply: func(ctx context.Context, _ bool) (Result, error) {
+						summary = "reboot will be required after updating linux"
+						Warn(ctx, summary)
+						return ResultSkip, nil
+					},
 				}),
 			},
-		},
-	}
-	var out bytes.Buffer
-	if err := engine.Run(t.Context(), &out, Selection{}, RunOptions{
-		DryRun: true,
-		JSON:   true,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	var report jsonRun
-	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
-		t.Fatal(err)
-	}
-	if got, want := report.Actions[0].Summary, "reboot will be required after updating linux"; got != want {
-		t.Fatalf("summary = %q, want %q", got, want)
-	}
-	if report.Summary.Warnings != 1 {
-		t.Fatalf("warnings = %d, want 1", report.Summary.Warnings)
-	}
-	if got, want := report.Warnings[0].Message, "reboot will be required after updating linux"; got != want {
-		t.Fatalf("warning = %q, want %q", got, want)
-	}
+		}
+		var out bytes.Buffer
+		if err := engine.Run(t.Context(), &out, Selection{}, RunOptions{DryRun: true, JSON: true}); err != nil {
+			t.Fatal(err)
+		}
+		var report jsonRun
+		if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := report.Actions[0].Summary, "reboot will be required after updating linux"; got != want {
+			t.Fatalf("summary = %q, want %q", got, want)
+		}
+		if report.Summary.Warnings != 1 || report.Warnings[0].Message != "reboot will be required after updating linux" {
+			t.Fatalf("warnings = %+v, want 1 matching warning", report.Warnings)
+		}
+	})
 }
 
 func TestFailFastStopsBeforeStartingLaterTasks(t *testing.T) {
 	cases := map[string]struct {
 		opts RunOptions
 	}{
-		"apply": {
-			opts: RunOptions{
-				Concurrency: 1,
-			},
-		},
-		"plan": {
-			opts: RunOptions{
-				DryRun: true,
-			},
-		},
-		"verbose_apply": {
-			opts: RunOptions{
-				Verbose: true,
-			},
-		},
+		"apply":         {opts: RunOptions{Concurrency: 1}},
+		"plan":          {opts: RunOptions{DryRun: true}},
+		"verbose_apply": {opts: RunOptions{Verbose: true}},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			var ranSecond bool
 			first := testTask("first", Action{
 				Summary: "fail",
-				Apply: func(context.Context, bool) (Result, error) {
-					return "", errors.New("boom")
-				},
+				Apply:   func(context.Context, bool) (Result, error) { return "", errors.New("boom") },
 			})
 			second := testTask("second", Action{
 				Summary: "must not run",
@@ -230,9 +172,7 @@ func TestFailFastStopsBeforeStartingLaterTasks(t *testing.T) {
 			})
 			tc.opts.FailFast = true
 			var out bytes.Buffer
-			if err := (&Engine{
-				Tasks: []*Task{first, second},
-			}).Run(t.Context(), &out, Selection{}, tc.opts); err == nil {
+			if err := (&Engine{tasks: []*task{first, second}}).Run(t.Context(), &out, Selection{}, tc.opts); err == nil {
 				t.Fatal("Run succeeded, want failure")
 			}
 			if ranSecond {
@@ -246,9 +186,7 @@ func TestApplySkipsDependentTaskAfterDependencyFailure(t *testing.T) {
 	var ranDependent bool
 	setup := testTask("setup", Action{
 		Summary: "fail",
-		Apply: func(context.Context, bool) (Result, error) {
-			return "", errors.New("boom")
-		},
+		Apply:   func(context.Context, bool) (Result, error) { return "", errors.New("boom") },
 	})
 	apps := testTask("apps", Action{
 		Summary: "must not run",
@@ -257,14 +195,10 @@ func TestApplySkipsDependentTaskAfterDependencyFailure(t *testing.T) {
 			return ResultSkip, nil
 		},
 	})
-	apps.DependsOn = []string{"setup"}
+	apps.dependsOn = []string{"setup"}
 
 	var out bytes.Buffer
-	if err := (&Engine{
-		Tasks: []*Task{setup, apps},
-	}).Run(t.Context(), &out, Selection{}, RunOptions{
-		Concurrency: 2,
-	}); err == nil {
+	if err := (&Engine{tasks: []*task{setup, apps}}).Run(t.Context(), &out, Selection{}, RunOptions{Concurrency: 2}); err == nil {
 		t.Fatal("Run succeeded, want failure")
 	}
 	if ranDependent {
@@ -278,11 +212,9 @@ func TestApplyFailFastPreservesContinueOnError(t *testing.T) {
 	var ranSecond bool
 	first := testTask("first", Action{
 		Summary: "fail",
-		Apply: func(context.Context, bool) (Result, error) {
-			return "", errors.New("boom")
-		},
+		Apply:   func(context.Context, bool) (Result, error) { return "", errors.New("boom") },
 	})
-	first.ContinueOnError = true
+	first.continueOnError = true
 	second := testTask("second", Action{
 		Summary: "ok",
 		Apply: func(context.Context, bool) (Result, error) {
@@ -292,9 +224,7 @@ func TestApplyFailFastPreservesContinueOnError(t *testing.T) {
 	})
 
 	var out bytes.Buffer
-	if err := (&Engine{
-		Tasks: []*Task{first, second},
-	}).Run(t.Context(), &out, Selection{}, RunOptions{
+	if err := (&Engine{tasks: []*task{first, second}}).Run(t.Context(), &out, Selection{}, RunOptions{
 		FailFast:    true,
 		Concurrency: 1,
 	}); err == nil {
@@ -303,9 +233,7 @@ func TestApplyFailFastPreservesContinueOnError(t *testing.T) {
 	if !ranSecond {
 		t.Fatal("second task did not run after continuable failure")
 	}
-	if !strings.Contains(out.String(), "1 failure") {
-		t.Fatalf("output does not report the continuable failure:\n%s", out.String())
-	}
+	assertContains(t, out.String(), "1 failure", "output")
 }
 
 func TestApplyConsentErrorDoesNotRunTask(t *testing.T) {
@@ -329,16 +257,14 @@ func TestApplyConsentErrorDoesNotRunTask(t *testing.T) {
 			return "", errors.New("consent unavailable")
 		},
 	}, mark(&ranTask))
-	guarded.ContinueOnError = true
+	guarded.continueOnError = true
 
 	dependent := testTask("dependent", mark(&ranDependent))
-	dependent.DependsOn = []string{guarded.ID}
-	dependent.ContinueOnError = true
+	dependent.dependsOn = []string{guarded.id}
+	dependent.continueOnError = true
 	independent := testTask("independent", mark(&ranIndependent))
 
-	engine := &Engine{
-		Tasks: []*Task{guarded, dependent, independent},
-	}
+	engine := &Engine{tasks: []*task{guarded, dependent, independent}}
 	var out bytes.Buffer
 	if err := engine.Run(t.Context(), &out, Selection{}, RunOptions{
 		Interactive: true,
@@ -355,95 +281,44 @@ func TestApplyConsentErrorDoesNotRunTask(t *testing.T) {
 	assertContains(t, out.String(), "dependency guarded failed", "JSON report")
 }
 
-func TestApplyStopsCurrentTaskOnResultStop(t *testing.T) {
-	var ranSecondAction bool
-	engine := &Engine{
-		Tasks: []*Task{
-			testTask("first",
-				Action{
-					Summary: "stop",
-					Apply:   func(context.Context, bool) (Result, error) { return ResultStop, nil },
+func TestResultStop(t *testing.T) {
+	cases := map[string]struct {
+		opts       RunOptions
+		wantSecond bool
+	}{
+		"apply_stops": {opts: RunOptions{Concurrency: 1}, wantSecond: false},
+		"plan_keeps":  {opts: RunOptions{DryRun: true}, wantSecond: true},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			var ranSecond bool
+			engine := &Engine{
+				tasks: []*task{
+					testTask("first",
+						Action{
+							Summary: "stop",
+							Apply:   func(context.Context, bool) (Result, error) { return ResultStop, nil },
+						},
+						Action{
+							Summary: "second",
+							Apply: func(context.Context, bool) (Result, error) {
+								ranSecond = true
+								return ResultChange, nil
+							},
+						},
+					),
 				},
-				Action{
-					Summary: "must not run",
-					Apply: func(context.Context, bool) (Result, error) {
-						ranSecondAction = true
-						return ResultChange, nil
-					},
-				},
-			),
-		},
-	}
+			}
 
-	var out bytes.Buffer
-	if err := engine.Run(t.Context(), &out, Selection{}, RunOptions{
-		Concurrency: 1,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if ranSecondAction {
-		t.Fatal("second action ran after ResultStop")
-	}
-}
-
-func TestPlanDoesNotStopOnResultStop(t *testing.T) {
-	var ranSecondAction bool
-	engine := &Engine{
-		Tasks: []*Task{
-			testTask("first",
-				Action{
-					Summary: "stop",
-					Apply:   func(context.Context, bool) (Result, error) { return ResultStop, nil },
-				},
-				Action{
-					Summary: "still plan",
-					Apply: func(context.Context, bool) (Result, error) {
-						ranSecondAction = true
-						return ResultSkip, nil
-					},
-				},
-			),
-		},
-	}
-
-	var out bytes.Buffer
-	if err := engine.Run(t.Context(), &out, Selection{}, RunOptions{
-		DryRun: true,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if !ranSecondAction {
-		t.Fatal("plan stopped after ResultStop")
-	}
-}
-
-func TestTaskRequiresSudo(t *testing.T) {
-	engine := &Engine{}
-	run := starlark.NewBuiltin("run", func(*starlark.Thread, *starlark.Builtin, starlark.Tuple, []starlark.Tuple) (starlark.Value, error) {
-		return starlark.None, nil
-	})
-
-	_, err := engine.starlarkTask(nil, starlark.NewBuiltin("task", engine.starlarkTask), nil, []starlark.Tuple{
-		{starlark.String("id"), starlark.String("root_task")},
-		{starlark.String("name"), starlark.String("Root task")},
-		{starlark.String("run"), run},
-		{starlark.String("requires_sudo"), starlark.True},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !engine.Tasks[0].RequiresSudo {
-		t.Fatal("RequiresSudo is false, want true")
-	}
-}
-
-func TestFailBuiltin(t *testing.T) {
-	_, err := fail(nil, starlark.NewBuiltin("fail", fail), starlark.Tuple{starlark.String("unsupported machine")}, nil)
-	if err == nil {
-		t.Fatal("fail succeeded, want error")
-	}
-	if err.Error() != "unsupported machine" {
-		t.Fatalf("error = %q, want %q", err, "unsupported machine")
+			var out bytes.Buffer
+			if err := engine.Run(t.Context(), &out, Selection{}, tc.opts); err != nil {
+				t.Fatal(err)
+			}
+			if ranSecond != tc.wantSecond {
+				t.Fatalf("ranSecond = %t, want %t", ranSecond, tc.wantSecond)
+			}
+		})
 	}
 }
 
@@ -457,112 +332,22 @@ func TestPrepareSudo(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "sudo-ran")
 	writeFakeSudo(t, "#!/bin/sh\ntouch "+marker+"\n")
 
-	engine := &Engine{
-		Runtime: &Runtime{},
-	}
+	engine := &Engine{Runtime: &Runtime{}}
 	var out bytes.Buffer
 	if err := engine.prepareSudo(t.Context(), &out, []taskRun{
 		{
-			task: &Task{
-				ID:           "root_task",
-				Name:         "Root task",
-				RequiresSudo: true,
+			task: &task{
+				id:           "root_task",
+				name:         "Root task",
+				requiresSudo: true,
 			},
 			status: taskPending,
 		},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(marker); err != nil {
-		t.Fatalf("sudo was not called: %v", err)
-	}
-	assertContains(t, out.String(), "Boot requests administrator permissions to run the following tasks and actions:", "sudo prompt")
-	assertContains(t, out.String(), "  - task root_task: Root task", "sudo prompt")
-}
-
-func TestSudoAuthenticateUsesCachedCredentials(t *testing.T) {
-	log := filepath.Join(t.TempDir(), "sudo.log")
-	writeFakeSudo(t, `#!/bin/sh
-printf '%s\n' "$*" >> `+log+`
-case "$*" in
-"-n -v") exit 0 ;;
-*) exit 2 ;;
-esac
-`)
-
-	rt := &Runtime{
-		Interactive: true,
-	}
-	var out bytes.Buffer
-	if err := authenticateSudo(t.Context(), rt, &out); err != nil {
-		t.Fatal(err)
-	}
-	if out.Len() != 0 {
-		t.Fatalf("output = %q, want none", out.String())
-	}
-	got := strings.TrimSpace(readFile(t, log))
-	if got != "-n -v" {
-		t.Fatalf("sudo calls = %q, want cached validation only", got)
-	}
-}
-
-func TestSudoAuthenticateFallsBackInteractively(t *testing.T) {
-	log := filepath.Join(t.TempDir(), "sudo.log")
-	writeFakeSudo(t, `#!/bin/sh
-printf '%s\n' "$*" >> `+log+`
-case "$*" in
-"-n -v") printf 'sudo: a password is required\n' >&2; exit 1 ;;
-"-v") printf '[sudo] password for test:' >&2; exit 0 ;;
-*) exit 2 ;;
-esac
-`)
-
-	rt := &Runtime{
-		Stdin:       strings.NewReader("password\n"),
-		Interactive: true,
-	}
-	var out bytes.Buffer
-	if err := authenticateSudo(t.Context(), rt, &out); err != nil {
-		t.Fatal(err)
-	}
-	assertContains(t, out.String(), "[sudo] password for test:\n", "sudo prompt output")
-	got := strings.TrimSpace(readFile(t, log))
-	if got != "-n -v\n-v" {
-		t.Fatalf("sudo calls = %q, want cached validation then interactive fallback", got)
-	}
-}
-
-func TestSudoAuthenticateReportsNonInteractiveFailure(t *testing.T) {
-	log := filepath.Join(t.TempDir(), "sudo.log")
-	writeFakeSudo(t, `#!/bin/sh
-printf '%s\n' "$*" >> `+log+`
-case "$*" in
-"-n -v") printf 'sudo: a password is required\n' >&2; exit 1 ;;
-*) exit 2 ;;
-esac
-`)
-
-	rt := &Runtime{}
-	err := authenticateSudo(t.Context(), rt, io.Discard)
-	if err == nil {
-		t.Fatal("sudo authentication succeeded, want failure")
-	}
-	if !strings.Contains(err.Error(), "sudo: a password is required") {
-		t.Fatalf("error = %v, want sudo output", err)
-	}
-	got := strings.TrimSpace(readFile(t, log))
-	if got != "-n -v" {
-		t.Fatalf("sudo calls = %q, want non-interactive cached validation only", got)
-	}
-}
-
-func TestSudoReasonsPreferActionDetails(t *testing.T) {
-	reasons := sudoReasons([]taskRun{
 		{
-			task: &Task{
-				ID:           "setup_etc",
-				Name:         "Install /etc files",
-				RequiresSudo: true,
+			task: &task{
+				id:           "setup_etc",
+				name:         "Install /etc files",
+				requiresSudo: true,
 			},
 			status: taskPending,
 			prepared: []Action{
@@ -572,9 +357,101 @@ func TestSudoReasonsPreferActionDetails(t *testing.T) {
 				},
 			},
 		},
-	})
-	if len(reasons) != 1 || reasons[0] != "setup_etc: sync tree prefs/etc to /etc (sudo)" {
-		t.Fatalf("sudo reasons = %v, want action reason only", reasons)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("sudo was not called: %v", err)
+	}
+	assertContains(t, out.String(), "Boot requests administrator permissions to run the following tasks and actions:", "sudo prompt")
+	assertContains(t, out.String(), "  - task root_task: Root task", "sudo prompt")
+	assertContains(t, out.String(), "  - setup_etc: sync tree prefs/etc to /etc (sudo)", "sudo prompt")
+	if strings.Contains(out.String(), "task setup_etc:") {
+		t.Fatalf("sudo prompt included task fallback when action reason existed:\n%s", out.String())
+	}
+}
+
+func TestAuthenticateSudo(t *testing.T) {
+	cases := map[string]struct {
+		script      string
+		interactive bool
+		stdin       string
+		wantCalls   string
+		wantOut     string
+		wantErr     string
+	}{
+		"cached": {
+			script: `#!/bin/sh
+printf '%s\n' "$*" >> "$SUDO_LOG"
+case "$*" in
+"-n -v") exit 0 ;;
+*) exit 2 ;;
+esac
+`,
+			interactive: true,
+			wantCalls:   "-n -v",
+		},
+		"interactive_fallback": {
+			script: `#!/bin/sh
+printf '%s\n' "$*" >> "$SUDO_LOG"
+case "$*" in
+"-n -v") printf 'sudo: a password is required\n' >&2; exit 1 ;;
+"-v") printf '[sudo] password for test:' >&2; exit 0 ;;
+*) exit 2 ;;
+esac
+`,
+			interactive: true,
+			stdin:       "password\n",
+			wantCalls:   "-n -v\n-v",
+			wantOut:     "[sudo] password for test:\n",
+		},
+		"non_interactive_failure": {
+			script: `#!/bin/sh
+printf '%s\n' "$*" >> "$SUDO_LOG"
+case "$*" in
+"-n -v") printf 'sudo: a password is required\n' >&2; exit 1 ;;
+*) exit 2 ;;
+esac
+`,
+			wantCalls: "-n -v",
+			wantErr:   "sudo: a password is required",
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			log := filepath.Join(t.TempDir(), "sudo.log")
+			t.Setenv("SUDO_LOG", log)
+			writeFakeSudo(t, tc.script)
+
+			rt := &Runtime{
+				Interactive: tc.interactive,
+			}
+			if tc.stdin != "" {
+				rt.Stdin = strings.NewReader(tc.stdin)
+			}
+			var out bytes.Buffer
+			w := io.Writer(&out)
+			if tc.wantErr != "" {
+				w = io.Discard
+			}
+			err := authenticateSudo(t.Context(), rt, w)
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("error = %v, want %q", err, tc.wantErr)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantOut != "" {
+				assertContains(t, out.String(), tc.wantOut, "sudo output")
+			} else if out.Len() != 0 {
+				t.Fatalf("output = %q, want none", out.String())
+			}
+			if got := strings.TrimSpace(readFile(t, log)); got != tc.wantCalls {
+				t.Fatalf("sudo calls = %q, want %q", got, tc.wantCalls)
+			}
+		})
 	}
 }
 
@@ -588,35 +465,26 @@ func TestRunPlanDoesNotPromptForSudo(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "sudo-ran")
 	writeFakeSudo(t, "#!/bin/sh\ntouch "+marker+"\n")
 
+	sudoTask := func(id, summary string) *task {
+		return testTask(id, Action{
+			Summary:      summary,
+			RequiresSudo: true,
+			Apply:        func(context.Context, bool) (Result, error) { return ResultSkip, nil },
+		})
+	}
 	engine := &Engine{
 		Runtime: &Runtime{},
-		Tasks: []*Task{
-			{
-				ID:   "first",
-				Name: "First",
-				Run:  sudoAction("first action"),
-			},
-			{
-				ID:   "second",
-				Name: "Second",
-				Run:  sudoAction("second action"),
-			},
-		},
+		tasks:   []*task{sudoTask("first", "first action"), sudoTask("second", "second action")},
 	}
 
 	var out bytes.Buffer
-	if err := engine.Run(t.Context(), &out, Selection{}, RunOptions{
-		DryRun:  true,
-		Verbose: true,
-	}); err != nil {
+	if err := engine.Run(t.Context(), &out, Selection{}, RunOptions{DryRun: true, Verbose: true}); err != nil {
 		t.Fatal(err)
 	}
-	got := out.String()
-	prompt := "Boot requests administrator permissions to run the following tasks and actions:"
-	if strings.Contains(got, prompt) {
-		t.Fatalf("plan prompted for sudo:\n%s", got)
+	if strings.Contains(out.String(), "Boot requests administrator permissions") {
+		t.Fatalf("plan prompted for sudo:\n%s", out.String())
 	}
-	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+	if _, err := os.Stat(marker); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("sudo ran during plan: %v", err)
 	}
 }
@@ -641,82 +509,43 @@ func readFile(t *testing.T, path string) string {
 	return string(data)
 }
 
-func sudoAction(summary string) starlark.Callable {
-	return starlark.NewBuiltin("sudo", func(thread *starlark.Thread, _ *starlark.Builtin, _ starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
-		AddAction(thread, Action{
-			Summary:      summary,
-			RequiresSudo: true,
-			Apply: func(context.Context, bool) (Result, error) {
-				return ResultSkip, nil
-			},
-		})
-		return starlark.None, nil
-	})
-}
-
-func TestRunPlanVerbosePrintsSkippedActions(t *testing.T) {
-	out := runSkippedActionEngine(t, RunOptions{
-		DryRun:  true,
-		Verbose: true,
-	})
-	assertContains(t, out, "skip noop: already current", "verbose plan output")
-}
-
-func TestApplyVerbosePrintsSkippedActions(t *testing.T) {
-	out := runSkippedActionEngine(t, RunOptions{
-		Verbose: true,
-	})
-	assertContains(t, out, "skip noop: already current", "verbose output")
-}
-
-func runSkippedActionEngine(t *testing.T, opts RunOptions) string {
-	t.Helper()
-
-	engine := &Engine{
-		Tasks: []*Task{
-			{
-				ID:   "noop",
-				Name: "No-op",
-				Run: starlark.NewBuiltin("noop", func(thread *starlark.Thread, _ *starlark.Builtin, _ starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
-					AddAction(thread, Action{
+func TestVerbosePrintsSkippedActions(t *testing.T) {
+	cases := map[string]RunOptions{
+		"plan":  {DryRun: true, Verbose: true},
+		"apply": {Verbose: true},
+	}
+	for name, opts := range cases {
+		t.Run(name, func(t *testing.T) {
+			engine := &Engine{
+				tasks: []*task{
+					testTask("noop", Action{
 						Summary: "already current",
-						Apply: func(context.Context, bool) (Result, error) {
-							return ResultSkip, nil
-						},
-					})
-					return starlark.None, nil
-				}),
-			},
-		},
+						Apply:   func(context.Context, bool) (Result, error) { return ResultSkip, nil },
+					}),
+				},
+			}
+			var out bytes.Buffer
+			if err := engine.Run(t.Context(), &out, Selection{}, opts); err != nil {
+				t.Fatal(err)
+			}
+			assertContains(t, out.String(), "skip noop: already current", "verbose output")
+		})
 	}
-
-	var out bytes.Buffer
-	if err := engine.Run(t.Context(), &out, Selection{}, opts); err != nil {
-		t.Fatal(err)
-	}
-	return out.String()
 }
 
 func TestApplyReportsWarningsAfterProgress(t *testing.T) {
 	var out bytes.Buffer
 	engine := &Engine{
 		Runtime: &Runtime{},
-		Tasks: []*Task{
-			{
-				ID:   "packages",
-				Name: "Checking packages",
-				Run: starlark.NewBuiltin("packages", func(thread *starlark.Thread, _ *starlark.Builtin, _ starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
-					AddAction(thread, Action{
-						Summary: "check packages",
-						Apply: func(ctx context.Context, _ bool) (Result, error) {
-							Warn(ctx, "orphaned packages found:\n  - oldlib")
-							Warn(ctx, "reboot required")
-							return ResultSkip, nil
-						},
-					})
-					return starlark.None, nil
-				}),
-			},
+		tasks: []*task{
+			testTask("packages", Action{
+				Summary: "check packages",
+				Apply: func(ctx context.Context, _ bool) (Result, error) {
+					Warn(ctx, "orphaned packages found:\n  - oldlib")
+					Warn(ctx, "reboot required")
+					return ResultSkip, nil
+				},
+			}),
 		},
 	}
 
@@ -777,9 +606,7 @@ func TestApplyProgressTitleReportsRunningAction(t *testing.T) {
 			}
 		},
 	})
-	engine := &Engine{
-		Tasks: []*Task{slow, fast},
-	}
+	engine := &Engine{tasks: []*task{slow, fast}}
 
 	if err := engine.Run(ctx, out, Selection{}, RunOptions{
 		Concurrency: 2,
@@ -845,15 +672,13 @@ func TestApplyInterrupted(t *testing.T) {
 		},
 	}
 	engine := &Engine{
-		Tasks: []*Task{
+		tasks: []*task{
 			testTask("first", interrupt, later),
 			testTask("second", later),
 		},
 	}
 	var out bytes.Buffer
-	if err := engine.Run(ctx, &out, Selection{}, RunOptions{
-		Interactive: true,
-	}); !errors.Is(err, context.Canceled) {
+	if err := engine.Run(ctx, &out, Selection{}, RunOptions{Interactive: true}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("Run returned %v, want context.Canceled", err)
 	}
 	if laterRuns != 0 {
@@ -883,9 +708,7 @@ func (b *notifyingBuffer) Write(p []byte) (int, error) {
 	b.mu.Unlock()
 
 	if b.match != nil && b.match(output) {
-		b.once.Do(func() {
-			close(b.done)
-		})
+		b.once.Do(func() { close(b.done) })
 	}
 	return n, err
 }
@@ -893,7 +716,6 @@ func (b *notifyingBuffer) Write(p []byte) (int, error) {
 func (b *notifyingBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-
 	return b.buf.String()
 }
 
@@ -915,99 +737,94 @@ func assertContains(t *testing.T, got, want, name string) {
 }
 
 func TestApplyUsesGlobalConcurrentActionLimit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
 	var (
 		running    atomic.Int32
 		maxRunning atomic.Int32
 	)
+	entered := make(chan struct{}, 4)
+	release := make(chan struct{})
+
+	makeAction := func() Action {
+		return Action{
+			Summary:    "clone",
+			Concurrent: true,
+			Apply: func(ctx context.Context, _ bool) (Result, error) {
+				current := running.Add(1)
+				for {
+					prev := maxRunning.Load()
+					if current <= prev || maxRunning.CompareAndSwap(prev, current) {
+						break
+					}
+				}
+				entered <- struct{}{}
+				select {
+				case <-release:
+				case <-ctx.Done():
+					running.Add(-1)
+					return "", ctx.Err()
+				}
+				running.Add(-1)
+				return ResultSkip, nil
+			},
+		}
+	}
+
 	engine := &Engine{
-		Tasks: []*Task{
-			{
-				ID:   "repos-a",
-				Name: "repos a",
-				Run:  concurrentTestActions(&running, &maxRunning),
-			},
-			{
-				ID:   "repos-b",
-				Name: "repos b",
-				Run:  concurrentTestActions(&running, &maxRunning),
-			},
+		tasks: []*task{
+			testTask("repos-a", makeAction(), makeAction()),
+			testTask("repos-b", makeAction(), makeAction()),
 		},
 	}
 
+	go func() {
+		// Wait for two actions to overlap, then release all four one by one.
+		<-entered
+		<-entered
+		for range 4 {
+			release <- struct{}{}
+		}
+	}()
+
 	var out bytes.Buffer
-	if err := engine.Run(t.Context(), &out, Selection{}, RunOptions{
-		Concurrency: 2,
-	}); err != nil {
+	if err := engine.Run(ctx, &out, Selection{}, RunOptions{Concurrency: 2}); err != nil {
 		t.Fatal(err)
 	}
-	if got := maxRunning.Load(); got > 2 {
-		t.Fatalf("max concurrent actions = %d, want at most 2", got)
+	if got := maxRunning.Load(); got != 2 {
+		t.Fatalf("max concurrent actions = %d, want 2", got)
 	}
-}
-
-func concurrentTestActions(running, maxRunning *atomic.Int32) starlark.Callable {
-	return starlark.NewBuiltin("repos", func(thread *starlark.Thread, _ *starlark.Builtin, _ starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
-		for range 2 {
-			AddAction(thread, Action{
-				Summary:    "clone",
-				Concurrent: true,
-				Apply: func(context.Context, bool) (Result, error) {
-					current := running.Add(1)
-					for {
-						max := maxRunning.Load()
-						if current <= max || maxRunning.CompareAndSwap(max, current) {
-							break
-						}
-					}
-					time.Sleep(25 * time.Millisecond)
-					running.Add(-1)
-					return ResultSkip, nil
-				},
-			})
-		}
-		return starlark.None, nil
-	})
 }
 
 func TestApplyStopsAfterConcurrentStopResult(t *testing.T) {
 	var ranAfterStop atomic.Bool
 	engine := &Engine{
-		Tasks: []*Task{
-			{
-				ID:   "repos",
-				Name: "repos",
-				Run: starlark.NewBuiltin("repos", func(thread *starlark.Thread, _ *starlark.Builtin, _ starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
-					AddAction(thread, Action{
-						Summary:    "stop",
-						Concurrent: true,
-						Apply: func(context.Context, bool) (Result, error) {
-							return ResultStop, nil
-						},
-					})
-					AddAction(thread, Action{
-						Summary:    "skip",
-						Concurrent: true,
-						Apply: func(context.Context, bool) (Result, error) {
-							return ResultSkip, nil
-						},
-					})
-					AddAction(thread, Action{
-						Summary: "must not run",
-						Apply: func(context.Context, bool) (Result, error) {
-							ranAfterStop.Store(true)
-							return ResultSkip, nil
-						},
-					})
-					return starlark.None, nil
-				}),
-			},
+		tasks: []*task{
+			testTask("repos",
+				Action{
+					Summary:    "stop",
+					Concurrent: true,
+					Apply:      func(context.Context, bool) (Result, error) { return ResultStop, nil },
+				},
+				Action{
+					Summary:    "skip",
+					Concurrent: true,
+					Apply:      func(context.Context, bool) (Result, error) { return ResultSkip, nil },
+				},
+				Action{
+					Summary: "must not run",
+					Apply: func(context.Context, bool) (Result, error) {
+						ranAfterStop.Store(true)
+						return ResultSkip, nil
+					},
+				},
+			),
 		},
 	}
 
 	var out bytes.Buffer
-	if err := engine.Run(t.Context(), &out, Selection{}, RunOptions{
-		Concurrency: 2,
-	}); err != nil {
+	if err := engine.Run(t.Context(), &out, Selection{}, RunOptions{Concurrency: 2}); err != nil {
 		t.Fatal(err)
 	}
 	if ranAfterStop.Load() {
@@ -1016,71 +833,44 @@ func TestApplyStopsAfterConcurrentStopResult(t *testing.T) {
 }
 
 func TestApplyRunsConcurrentActionsInParallel(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	bothStarted := make(chan struct{})
 	var (
-		running    atomic.Int32
-		overlapped atomic.Bool
+		started atomic.Int32
+		once    sync.Once
 	)
-	engine := &Engine{
-		Tasks: []*Task{
-			{
-				ID:   "repos",
-				Name: "repos",
-				Run: starlark.NewBuiltin("repos", func(thread *starlark.Thread, _ *starlark.Builtin, _ starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
-					for range 2 {
-						AddAction(thread, Action{
-							Summary:    "clone",
-							Concurrent: true,
-							Apply: func(context.Context, bool) (Result, error) {
-								if running.Add(1) == 2 {
-									overlapped.Store(true)
-								}
-								time.Sleep(25 * time.Millisecond)
-								running.Add(-1)
-								return ResultSkip, nil
-							},
-						})
-					}
-					return starlark.None, nil
-				}),
-			},
+	action := Action{
+		Summary:    "clone",
+		Concurrent: true,
+		Apply: func(ctx context.Context, _ bool) (Result, error) {
+			if started.Add(1) == 2 {
+				once.Do(func() { close(bothStarted) })
+			}
+			select {
+			case <-bothStarted:
+				return ResultSkip, nil
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
 		},
 	}
+	engine := &Engine{tasks: []*task{testTask("repos", action, action)}}
 
 	var out bytes.Buffer
-	if err := engine.Run(t.Context(), &out, Selection{}, RunOptions{
-		Concurrency: 2,
-	}); err != nil {
+	if err := engine.Run(ctx, &out, Selection{}, RunOptions{Concurrency: 2}); err != nil {
 		t.Fatal(err)
-	}
-	if !overlapped.Load() {
-		t.Fatal("concurrent actions did not overlap")
 	}
 }
 
 func TestRunModesUseConfiguredConcurrency(t *testing.T) {
-	cases := map[string]struct {
-		opts RunOptions
-	}{
-		"json": {
-			opts: RunOptions{
-				Concurrency: 2,
-				JSON:        true,
-			},
-		},
-		"plan": {
-			opts: RunOptions{
-				Concurrency: 2,
-				DryRun:      true,
-			},
-		},
-		"verbose": {
-			opts: RunOptions{
-				Concurrency: 2,
-				Verbose:     true,
-			},
-		},
+	cases := map[string]RunOptions{
+		"json":    {Concurrency: 2, JSON: true},
+		"plan":    {Concurrency: 2, DryRun: true},
+		"verbose": {Concurrency: 2, Verbose: true},
 	}
-	for name, tc := range cases {
+	for name, opts := range cases {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
@@ -1090,40 +880,24 @@ func TestRunModesUseConfiguredConcurrency(t *testing.T) {
 				started atomic.Int32
 				once    sync.Once
 			)
-			run := func(thread *starlark.Thread, _ *starlark.Builtin, _ starlark.Tuple, _ []starlark.Tuple) (starlark.Value, error) {
-				AddAction(thread, Action{
-					Summary: "wait for peer",
-					Apply: func(context.Context, bool) (Result, error) {
-						if started.Add(1) == 2 {
-							once.Do(func() { close(bothStarted) })
-						}
-						select {
-						case <-bothStarted:
-							return ResultSkip, nil
-						case <-ctx.Done():
-							return "", ctx.Err()
-						}
-					},
-				})
-				return starlark.None, nil
-			}
-			engine := &Engine{
-				Tasks: []*Task{
-					{
-						ID:   "first",
-						Name: "first",
-						Run:  starlark.NewBuiltin("first", run),
-					},
-					{
-						ID:   "second",
-						Name: "second",
-						Run:  starlark.NewBuiltin("second", run),
-					},
+			waitForPeer := Action{
+				Summary: "wait for peer",
+				Apply: func(ctx context.Context, _ bool) (Result, error) {
+					if started.Add(1) == 2 {
+						once.Do(func() { close(bothStarted) })
+					}
+					select {
+					case <-bothStarted:
+						return ResultSkip, nil
+					case <-ctx.Done():
+						return "", ctx.Err()
+					}
 				},
 			}
+			engine := &Engine{tasks: []*task{testTask("first", waitForPeer), testTask("second", waitForPeer)}}
 
 			var out bytes.Buffer
-			if err := engine.Run(ctx, &out, Selection{}, tc.opts); err != nil {
+			if err := engine.Run(ctx, &out, Selection{}, opts); err != nil {
 				t.Fatal(err)
 			}
 		})

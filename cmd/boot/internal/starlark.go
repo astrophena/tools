@@ -42,14 +42,6 @@ func FileMode(name string, mode int) (os.FileMode, error) {
 	return os.FileMode(mode).Perm(), nil
 }
 
-// NonEmpty validates a required string argument.
-func NonEmpty(name, value string) error {
-	if value == "" {
-		return fmt.Errorf("%s cannot be empty", name)
-	}
-	return nil
-}
-
 // StringList converts a Starlark list to strings, omitting empty values.
 func StringList(name string, list *starlark.List) ([]string, error) {
 	if list == nil {

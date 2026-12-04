@@ -18,7 +18,7 @@ type actionResult struct {
 }
 
 type taskRun struct {
-	task         *Task
+	task         *task
 	prepared     []Action
 	status       taskStatus
 	err          error
@@ -47,7 +47,7 @@ func execute(ctx context.Context, runs []taskRun, opts RunOptions, warnings *war
 	byID := make(map[string]*taskRun, len(runs))
 	for i := range runs {
 		r := &runs[i]
-		byID[r.task.ID] = r
+		byID[r.task.id] = r
 		if r.status != taskPending {
 			progress.taskDone()
 		}
@@ -74,7 +74,7 @@ func execute(ctx context.Context, runs []taskRun, opts RunOptions, warnings *war
 					r.err = fmt.Errorf("dependency %s failed", dep)
 					r.status = taskFailed
 					progress.taskDone()
-					if opts.FailFast && !r.task.ContinueOnError {
+					if opts.FailFast && !r.task.continueOnError {
 						stopping = true
 						break
 					}
@@ -102,7 +102,7 @@ func execute(ctx context.Context, runs []taskRun, opts RunOptions, warnings *war
 		r.status = taskSucceeded
 		if slices.ContainsFunc(r.executionActions(), func(a actionResult) bool { return a.err != nil }) {
 			r.status = taskFailed
-			stopping = stopping || opts.FailFast && !r.task.ContinueOnError
+			stopping = stopping || opts.FailFast && !r.task.continueOnError
 		}
 		progress.taskDone()
 	}
@@ -135,7 +135,7 @@ func (r *taskRun) execute(ctx context.Context, opts RunOptions, warnings *warnin
 
 		for _, action := range batch {
 			if action.result == ResultStop && !opts.DryRun ||
-				action.err != nil && opts.FailFast && !r.task.ContinueOnError {
+				action.err != nil && opts.FailFast && !r.task.continueOnError {
 				return
 			}
 		}
@@ -153,11 +153,11 @@ func (r *taskRun) apply(ctx context.Context, action *Action, dryRun bool, warnin
 	defer limiter.release()
 	progress.startAction(action)
 	defer progress.finishAction(action)
-	return r.runAction(ctx, *action, dryRun, warnings)
+	return r.runAction(ctx, action, dryRun, warnings)
 }
 
-func (r *taskRun) runAction(ctx context.Context, action Action, dryRun bool, warnings *warningCollector) actionResult {
-	result, err := warnings.run(ctx, r.task, action, dryRun)
+func (r *taskRun) runAction(ctx context.Context, action *Action, dryRun bool, warnings *warningCollector) actionResult {
+	result, err := action.Apply(warnings.context(ctx, r.task, action), dryRun)
 	return actionResult{
 		description: action.description(),
 		result:      result,
@@ -165,8 +165,8 @@ func (r *taskRun) runAction(ctx context.Context, action Action, dryRun bool, war
 	}
 }
 
-func taskDependency(byID map[string]*taskRun, task *Task) (failed string, waiting bool) {
-	for _, dep := range task.DependsOn {
+func taskDependency(byID map[string]*taskRun, t *task) (failed string, waiting bool) {
+	for _, dep := range t.dependsOn {
 		switch byID[dep].status {
 		case taskPending, taskRunning:
 			waiting = true
@@ -192,30 +192,4 @@ func (l actionLimiter) acquire(ctx context.Context) error {
 	}
 }
 
-func (l actionLimiter) release() {
-	<-l
-}
-
-// colorCode is tiny instead of using a terminal styling package; boot only
-// needs a few stable labels in human output.
-type colorCode string
-
-const (
-	colorGreen  colorCode = "\033[32m"
-	colorYellow colorCode = "\033[33m"
-	colorRed    colorCode = "\033[31m"
-)
-
-func (e *Engine) color(s string, code colorCode) string {
-	if !e.colorEnabled() {
-		return s
-	}
-	return string(code) + s + "\033[0m"
-}
-
-func (e *Engine) colorEnabled() bool {
-	if e.Runtime == nil {
-		return true
-	}
-	return e.Runtime.Color
-}
+func (l actionLimiter) release() { <-l }

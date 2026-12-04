@@ -12,11 +12,6 @@ import (
 )
 
 // host implements the host() builtin.
-//
-// Recipes often need a small amount of runtime metadata before registering
-// tasks. Exposing it through one struct keeps those top-level decisions
-// declarative and avoids shelling out from Starlark just to learn the hostname,
-// recipe root, home directory, or privilege mode.
 func (e *Engine) host(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	if err := starlark.UnpackArgs(b.Name(), args, kwargs); err != nil {
 		return nil, err
