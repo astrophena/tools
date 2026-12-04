@@ -7,7 +7,9 @@ package main
 import (
 	"cmp"
 	"context"
+	"errors"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -27,12 +29,13 @@ import (
 
 const tgAPI = "https://api.telegram.org"
 
-func main() { service.Run(new(engine)) }
+var errNoHost = errors.New("HOST environment variable is not set")
 
-type engine struct {
-	init syncx.Lazy[error] // main initialization
+func main() { service.Run(new(server)) }
 
-	// initialized by doInit
+type server struct {
+	init syncx.Lazy[error]
+
 	bot      *bot.Bot
 	gistc    *gist.Client
 	mux      *http.ServeMux
@@ -40,7 +43,7 @@ type engine struct {
 	scrubber *strings.Replacer
 	store    cache.Store
 
-	// configuration, read-only after initialization
+	// Configuration, read-only after initialization.
 	databasePath string
 	llmAPIKey    string
 	llmAPIURL    string
@@ -54,129 +57,121 @@ type engine struct {
 	tgToken      string
 }
 
-func (e *engine) PublicEndpoint(ctx context.Context) (*service.EndpointConfig, error) {
-	return e.endpointConfig(ctx, false)
+func (s *server) PublicEndpoint(ctx context.Context) (*service.EndpointConfig, error) {
+	return s.endpointConfig(ctx, false)
 }
 
-func (e *engine) AdminEndpoint(ctx context.Context) (*service.EndpointConfig, error) {
-	return e.endpointConfig(ctx, true)
+func (s *server) AdminEndpoint(ctx context.Context) (*service.EndpointConfig, error) {
+	return s.endpointConfig(ctx, true)
 }
 
-func (e *engine) endpointConfig(ctx context.Context, admin bool) (*service.EndpointConfig, error) {
-	if err := e.init.Get(func() error {
-		return e.doInit(ctx)
+func (s *server) endpointConfig(ctx context.Context, admin bool) (*service.EndpointConfig, error) {
+	if err := s.init.Get(func() error {
+		return s.doInit(ctx)
 	}); err != nil {
 		return nil, err
 	}
-	ec := &service.EndpointConfig{
-		Mux:      e.mux,
-		StaticFS: staticFS,
-	}
+	mux := s.mux
 	if admin {
-		ec.Mux = e.adminMux
+		mux = s.adminMux
 	}
-	return ec, nil
+	return &service.EndpointConfig{
+		Mux:      mux,
+		StaticFS: staticFS,
+	}, nil
 }
 
-func (e *engine) Shutdown(context.Context) error { return e.store.Close() }
+func (s *server) Shutdown(context.Context) error {
+	if s.store == nil {
+		return nil
+	}
+	return s.store.Close()
+}
 
-func (e *engine) doInit(ctx context.Context) error {
+func (s *server) doInit(ctx context.Context) error {
 	env := cli.GetEnv(ctx)
 
-	// Load configuration from environment variables.
-	e.databasePath = cmp.Or(e.databasePath, env.Getenv("DATABASE_PATH"))
-	e.llmAPIKey = cmp.Or(e.llmAPIKey, env.Getenv("LLM_API_KEY"))
-	e.llmAPIURL = cmp.Or(e.llmAPIURL, env.Getenv("LLM_API_URL"))
-	e.llmUsagePath = cmp.Or(e.llmUsagePath, env.Getenv("LLM_USAGE_PATH"))
-	e.ghToken = cmp.Or(e.ghToken, env.Getenv("GH_TOKEN"))
-	e.gistID = cmp.Or(e.gistID, env.Getenv("GIST_ID"))
-	e.host = cmp.Or(e.host, env.Getenv("HOST"))
-	e.tgOwner = cmp.Or(e.tgOwner, parseInt(env.Getenv("TG_OWNER")))
-	e.tgSecret = cmp.Or(e.tgSecret, env.Getenv("TG_SECRET"))
-	e.tgToken = cmp.Or(e.tgToken, env.Getenv("TG_TOKEN"))
+	s.databasePath = cmp.Or(s.databasePath, env.Getenv("DATABASE_PATH"))
+	s.llmAPIKey = cmp.Or(s.llmAPIKey, env.Getenv("LLM_API_KEY"))
+	s.llmAPIURL = cmp.Or(s.llmAPIURL, env.Getenv("LLM_API_URL"))
+	s.llmUsagePath = cmp.Or(s.llmUsagePath, env.Getenv("LLM_USAGE_PATH"), "llm-usage.json")
+	s.ghToken = cmp.Or(s.ghToken, env.Getenv("GH_TOKEN"))
+	s.gistID = cmp.Or(s.gistID, env.Getenv("GIST_ID"))
+	s.host = cmp.Or(s.host, env.Getenv("HOST"))
+	s.tgOwner = cmp.Or(s.tgOwner, parseInt(env.Getenv("TG_OWNER")))
+	s.tgSecret = cmp.Or(s.tgSecret, env.Getenv("TG_SECRET"))
+	s.tgToken = cmp.Or(s.tgToken, env.Getenv("TG_TOKEN"))
 
-	if e.httpc == nil {
-		e.httpc = &http.Client{
-			// Increase timeout to properly handle LLM API response times.
-			Timeout: 60 * time.Second,
-		}
+	if s.httpc == nil {
+		// Allow time for LLM API responses.
+		s.httpc = &http.Client{Timeout: 60 * time.Second}
 	}
 
-	scrubPairs := make([]string, 0, 10)
-	for _, val := range []string{
-		e.ghToken,
-		e.gistID,
-		e.tgSecret,
-		e.tgToken,
-		e.llmAPIKey,
-	} {
+	secrets := [...]string{s.ghToken, s.gistID, s.tgSecret, s.tgToken, s.llmAPIKey}
+	scrubPairs := make([]string, 0, 2*len(secrets))
+	for _, val := range secrets {
 		if val != "" {
 			scrubPairs = append(scrubPairs, val, "[EXPUNGED]")
 		}
 	}
 	if len(scrubPairs) > 0 {
-		e.scrubber = strings.NewReplacer(scrubPairs...)
+		s.scrubber = strings.NewReplacer(scrubPairs...)
 	}
 
-	e.gistc = &gist.Client{
-		Token:      e.ghToken,
-		HTTPClient: e.httpc,
-		Scrubber:   e.scrubber,
+	s.gistc = &gist.Client{
+		Token:      s.ghToken,
+		HTTPClient: s.httpc,
+		Scrubber:   s.scrubber,
 	}
 
 	const kvCacheTTL = 24 * time.Hour
-	if e.databasePath != "" {
-		s, err := cache.NewJSONFile(ctx, e.databasePath, kvCacheTTL)
+	if s.databasePath != "" {
+		store, err := cache.NewJSONFile(ctx, s.databasePath, kvCacheTTL)
 		if err != nil {
 			return err
 		}
-		e.store = s
+		s.store = store
 	} else {
-		e.store = cache.NewMem(ctx, kvCacheTTL)
-	}
-
-	if e.llmUsagePath == "" {
-		e.llmUsagePath = "llm-usage.json"
+		s.store = cache.NewMem(ctx, kvCacheTTL)
 	}
 
 	opts := bot.Opts{
-		Token:        e.tgToken,
-		Secret:       e.tgSecret,
-		Owner:        e.tgOwner,
-		HTTPClient:   e.httpc,
-		KVCache:      kvcache.Module(e.store),
-		Scrubber:     e.scrubber,
+		Token:        s.tgToken,
+		Secret:       s.tgSecret,
+		Owner:        s.tgOwner,
+		HTTPClient:   s.httpc,
+		KVCache:      kvcache.Module(s.store),
+		Scrubber:     s.scrubber,
 		Logger:       logger.Get(ctx).Logger.WithGroup("bot"),
-		LLMUsagePath: e.llmUsagePath,
+		LLMUsagePath: s.llmUsagePath,
 	}
 
-	if e.llmAPIKey != "" && e.llmAPIURL != "" {
+	if s.llmAPIKey != "" && s.llmAPIURL != "" {
 		opts.LLMClient = &llm.Client{
-			APIKey:     e.llmAPIKey,
-			APIURL:     e.llmAPIURL,
-			HTTPClient: e.httpc,
-			Scrubber:   e.scrubber,
+			APIKey:     s.llmAPIKey,
+			APIURL:     s.llmAPIURL,
+			HTTPClient: s.httpc,
+			Scrubber:   s.scrubber,
 		}
 	}
 
-	me, err := e.getMe(ctx)
+	me, err := s.getMe(ctx)
 	if err != nil {
 		return err
 	}
 	opts.BotID = me.Result.ID
 	opts.BotUsername = me.Result.Username
 
-	e.bot = bot.New(opts)
+	s.bot = bot.New(opts)
 
-	if err := e.loadFromGist(ctx); err != nil {
+	if err := s.loadFromGist(ctx); err != nil {
 		return err
 	}
-	if err := e.setWebhook(ctx); err != nil {
+	if err := s.setWebhook(ctx); err != nil {
 		return err
 	}
 
-	e.initRoutes()
-
+	s.initRoutes()
 	return nil
 }
 
@@ -188,16 +183,35 @@ func parseInt(s string) int64 {
 	return i
 }
 
-func (e *engine) getMe(ctx context.Context) (getMeResponse, error) {
-	return request.Make[getMeResponse](ctx, request.Params{
-		Method:     http.MethodGet,
-		URL:        tgAPI + "/bot" + e.tgToken + "/getMe",
-		HTTPClient: e.httpc,
-		Headers: map[string]string{
-			"User-Agent": version.UserAgent(),
-		},
-		Scrubber: e.scrubber,
-	})
+func (s *server) telegramParams(httpMethod, apiMethod string, body any) request.Params {
+	return request.Params{
+		Method:     httpMethod,
+		URL:        tgAPI + "/bot" + s.tgToken + "/" + apiMethod,
+		Body:       body,
+		Headers:    map[string]string{"User-Agent": version.UserAgent()},
+		HTTPClient: s.httpc,
+		Scrubber:   s.scrubber,
+	}
+}
+
+func (s *server) getMe(ctx context.Context) (getMeResponse, error) {
+	return request.Make[getMeResponse](ctx, s.telegramParams(http.MethodGet, "getMe", nil))
+}
+
+func (s *server) setWebhook(ctx context.Context) error {
+	if s.host == "" {
+		return errNoHost
+	}
+	u := &url.URL{
+		Scheme: "https",
+		Host:   s.host,
+		Path:   "/telegram",
+	}
+	_, err := request.Make[request.IgnoreResponse](ctx, s.telegramParams(http.MethodPost, "setWebhook", map[string]string{
+		"url":          u.String(),
+		"secret_token": s.tgSecret,
+	}))
+	return err
 }
 
 type getMeResponse struct {
@@ -207,8 +221,8 @@ type getMeResponse struct {
 	} `json:"result"`
 }
 
-func (e *engine) loadFromGist(ctx context.Context) error {
-	g, err := e.gistc.Get(ctx, e.gistID)
+func (s *server) loadFromGist(ctx context.Context) error {
+	g, err := s.gistc.Get(ctx, s.gistID)
 	if err != nil {
 		return err
 	}
@@ -216,6 +230,5 @@ func (e *engine) loadFromGist(ctx context.Context) error {
 	for name, file := range g.Files {
 		files[name] = file.Content
 	}
-
-	return e.bot.Load(ctx, files)
+	return s.bot.Load(ctx, files)
 }

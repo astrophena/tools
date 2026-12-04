@@ -22,7 +22,8 @@ import (
 	"go.astrophena.name/base/web/service"
 )
 
-func TestEngineEndpoints(t *testing.T) {
+func TestServerEndpoints(t *testing.T) {
+	t.Parallel()
 	const (
 		gistID   = "test-gist"
 		ghToken  = "github-secret"
@@ -61,7 +62,7 @@ func TestEngineEndpoints(t *testing.T) {
 		Logger: slog.New(slog.NewTextHandler(t.Output(), nil)),
 		Level:  level,
 	})
-	e := &engine{
+	s := &server{
 		ghToken:      ghToken,
 		gistID:       gistID,
 		host:         host,
@@ -72,16 +73,16 @@ func TestEngineEndpoints(t *testing.T) {
 		tgToken:      tgToken,
 	}
 
-	public, err := e.PublicEndpoint(ctx)
+	public, err := s.PublicEndpoint(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	admin, err := e.AdminEndpoint(ctx)
+	admin, err := s.AdminEndpoint(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		if err := e.Shutdown(t.Context()); err != nil {
+		if err := s.Shutdown(t.Context()); err != nil {
 			t.Fatal(err)
 		}
 	})

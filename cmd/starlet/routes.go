@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"sync"
 
 	"go.astrophena.name/base/humanfmt"
@@ -28,14 +29,13 @@ var staticFS embed.FS
 
 const documentationURL = "https://go.astrophena.name/tools/cmd/starlet"
 
-func (e *engine) initRoutes() {
-	e.mux = http.NewServeMux()
-	e.adminMux = http.NewServeMux()
+func (s *server) initRoutes() {
+	s.mux = http.NewServeMux()
+	s.adminMux = http.NewServeMux()
 
-	e.mux.HandleFunc("/", e.handlePublicRoot)
-	e.mux.HandleFunc("POST /telegram", e.bot.HandleTelegramWebhook)
+	s.mux.HandleFunc("/", redirectRoot(documentationURL))
+	s.mux.HandleFunc("POST /telegram", s.bot.HandleTelegramWebhook)
 
-	// Starlark environment documentation, cached for this engine.
 	docs := sync.OnceValue(func() string {
 		parser := &markdown.Parser{
 			Strikethrough:      true,
@@ -46,9 +46,9 @@ func (e *engine) initRoutes() {
 			SmartDash:          true,
 			SmartQuote:         true,
 		}
-		return markdown.ToHTML(parser.Parse(e.bot.Documentation()))
+		return markdown.ToHTML(parser.Parse(s.bot.Documentation()))
 	})
-	e.mux.HandleFunc("GET /env", func(w http.ResponseWriter, r *http.Request) {
+	s.mux.HandleFunc("GET /env", func(w http.ResponseWriter, r *http.Request) {
 		css := web.StaticHashName(r.Context(), "static/css/main.css")
 		var buf bytes.Buffer
 		if err := environmentPage(css, docs()).Render(r.Context(), &buf); err != nil {
@@ -59,42 +59,20 @@ func (e *engine) initRoutes() {
 		buf.WriteTo(w)
 	})
 
-	// Admin mux.
-	e.adminMux.HandleFunc("/", e.handleAdminRoot)
+	s.adminMux.HandleFunc("/", redirectRoot("/debug/"))
 
-	// Debug routes.
-	dbg := web.Debugger(e.adminMux)
-	dbg.MenuFunc(e.debugMenu)
+	dbg := web.Debugger(s.adminMux)
+	dbg.MenuFunc(s.debugMenu)
 	dbg.KVFunc("Loaded Starlark modules", func() any {
-		return fmt.Sprintf("%+v", e.bot.Visited())
+		return fmt.Sprintf("%+v", s.bot.Visited())
 	})
-	if s, ok := e.store.(*cache.JSONFile); ok {
+	if jf, ok := s.store.(*cache.JSONFile); ok {
 		dbg.KVFunc("KV cache store", func() any {
-			stats := s.Stats()
-			return fmt.Sprintf(
-				"path=%s\nmetrics=%s\nttl=%s\nsession_gets=%d\nsession_sets=%d\nsession_rewrites=%d\nsession_rewrite_bytes=%s (%d)\ntotal_gets=%d\ntotal_sets=%d\ntotal_rewrites=%d\ntotal_rewrite_bytes=%s (%d)\ncurrent_size=%s (%d)\nexpired=%d\ncleanup_deletes=%d",
-				stats.Path,
-				stats.MetricsPath,
-				stats.TTL,
-				stats.Gets,
-				stats.Sets,
-				stats.Rewrites,
-				humanfmt.Bytes(stats.RewriteBytes),
-				stats.RewriteBytes,
-				stats.TotalGets,
-				stats.TotalSets,
-				stats.TotalRewrites,
-				humanfmt.Bytes(stats.TotalRewriteBytes),
-				stats.TotalRewriteBytes,
-				humanfmt.Bytes(uint64(stats.FileSizeBytes)),
-				stats.FileSizeBytes,
-				stats.TotalExpired,
-				stats.TotalCleanupDeletes,
-			)
+			return formatCacheStats(jf.Stats())
 		})
 	}
 	dbg.HandleFunc("reload", "Reload", func(w http.ResponseWriter, r *http.Request) {
-		if err := e.loadFromGist(r.Context()); err != nil {
+		if err := s.loadFromGist(r.Context()); err != nil {
 			web.RespondError(w, r, err)
 			return
 		}
@@ -102,23 +80,36 @@ func (e *engine) initRoutes() {
 	})
 }
 
-func (e *engine) handlePublicRoot(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" {
-		web.RespondError(w, r, web.ErrNotFound)
-		return
-	}
-	http.Redirect(w, r, documentationURL, http.StatusFound)
+func formatCacheStats(stats cache.JSONFileStats) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "path=%s\n", stats.Path)
+	fmt.Fprintf(&b, "metrics=%s\n", stats.MetricsPath)
+	fmt.Fprintf(&b, "ttl=%s\n", stats.TTL)
+	fmt.Fprintf(&b, "session_gets=%d\n", stats.Gets)
+	fmt.Fprintf(&b, "session_sets=%d\n", stats.Sets)
+	fmt.Fprintf(&b, "session_rewrites=%d\n", stats.Rewrites)
+	fmt.Fprintf(&b, "session_rewrite_bytes=%s (%d)\n", humanfmt.Bytes(stats.RewriteBytes), stats.RewriteBytes)
+	fmt.Fprintf(&b, "total_gets=%d\n", stats.TotalGets)
+	fmt.Fprintf(&b, "total_sets=%d\n", stats.TotalSets)
+	fmt.Fprintf(&b, "total_rewrites=%d\n", stats.TotalRewrites)
+	fmt.Fprintf(&b, "total_rewrite_bytes=%s (%d)\n", humanfmt.Bytes(stats.TotalRewriteBytes), stats.TotalRewriteBytes)
+	fmt.Fprintf(&b, "current_size=%s (%d)\n", humanfmt.Bytes(uint64(stats.FileSizeBytes)), stats.FileSizeBytes)
+	fmt.Fprintf(&b, "expired=%d\n", stats.TotalExpired)
+	fmt.Fprintf(&b, "cleanup_deletes=%d", stats.TotalCleanupDeletes)
+	return b.String()
 }
 
-func (e *engine) handleAdminRoot(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" {
-		web.RespondError(w, r, web.ErrNotFound)
-		return
+func redirectRoot(target string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			web.RespondError(w, r, web.ErrNotFound)
+			return
+		}
+		http.Redirect(w, r, target, http.StatusFound)
 	}
-	http.Redirect(w, r, "/debug/", http.StatusFound)
 }
 
-func (e *engine) debugMenu(r *http.Request) []web.MenuItem {
+func (s *server) debugMenu(r *http.Request) []web.MenuItem {
 	sprite := web.StaticHashName(r.Context(), "static/icons/sprite.svg")
 	var buf bytes.Buffer
 	if err := documentationLink(sprite).Render(r.Context(), &buf); err != nil {
