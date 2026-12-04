@@ -68,15 +68,18 @@ func configPath(env *cli.Env) (string, error) {
 	if xdg := env.Getenv("XDG_CONFIG_HOME"); xdg != "" {
 		return filepath.Join(expandHome(env, xdg), "boot", "config.star"), nil
 	}
-	home := env.Getenv("HOME")
-	if home == "" {
-		var err error
-		home, err = os.UserHomeDir()
-		if err != nil {
-			return "", err
-		}
+	home, err := homeDir(env)
+	if err != nil {
+		return "", err
 	}
 	return filepath.Join(home, ".config", "boot", "config.star"), nil
+}
+
+func homeDir(env *cli.Env) (string, error) {
+	if home := env.Getenv("HOME"); home != "" {
+		return home, nil
+	}
+	return os.UserHomeDir()
 }
 
 func (c *options) configure(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
@@ -108,16 +111,15 @@ func (c *options) configure(_ *starlark.Thread, b *starlark.Builtin, args starla
 }
 
 func expandHome(env *cli.Env, path string) string {
-	if path == "~" || strings.HasPrefix(path, "~/") {
-		home := env.Getenv("HOME")
-		if home == "" {
-			if userHome, err := os.UserHomeDir(); err == nil {
-				home = userHome
-			}
-		}
-		if home != "" {
-			return filepath.Join(home, filepath.FromSlash(strings.TrimPrefix(strings.TrimPrefix(path, "~"), "/")))
-		}
+	if path != "~" && !strings.HasPrefix(path, "~/") {
+		return path
 	}
-	return path
+	home, err := homeDir(env)
+	if err != nil || home == "" {
+		return path
+	}
+	if path == "~" {
+		return home
+	}
+	return filepath.Join(home, filepath.FromSlash(strings.TrimPrefix(path, "~/")))
 }

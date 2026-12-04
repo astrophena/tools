@@ -7,7 +7,7 @@ and provides the shared API for built-in modules.
 
 `cmd/boot/main.go` creates an `Engine` with a `Runtime`, a recipe entrypoint
 (usually `BOOT.star`), and the available modules. `Engine.Load` evaluates the
-recipe with `task`, `fail`, `host`, and the modules as Starlark globals.
+recipe with `task`, `fail`, `host`, `struct`, and the modules as Starlark globals.
 Top-level code should register tasks; task functions create actions through
 modules.
 

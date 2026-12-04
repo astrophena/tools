@@ -19,18 +19,18 @@ import (
 	"go.astrophena.name/base/cli"
 	"go.astrophena.name/base/filelock"
 	boot "go.astrophena.name/tools/cmd/boot/internal"
-	bootconsent "go.astrophena.name/tools/cmd/boot/internal/consent"
-	bootenv "go.astrophena.name/tools/cmd/boot/internal/env"
-	bootfetch "go.astrophena.name/tools/cmd/boot/internal/fetch"
-	bootflatpak "go.astrophena.name/tools/cmd/boot/internal/flatpak"
-	bootfs "go.astrophena.name/tools/cmd/boot/internal/fs"
-	bootgit "go.astrophena.name/tools/cmd/boot/internal/git"
-	bootgo "go.astrophena.name/tools/cmd/boot/internal/golang"
-	bootpkg "go.astrophena.name/tools/cmd/boot/internal/packages"
-	bootprogram "go.astrophena.name/tools/cmd/boot/internal/program"
-	bootrescue "go.astrophena.name/tools/cmd/boot/internal/rescue"
-	bootssh "go.astrophena.name/tools/cmd/boot/internal/ssh"
-	bootsystemd "go.astrophena.name/tools/cmd/boot/internal/systemd"
+	"go.astrophena.name/tools/cmd/boot/internal/consent"
+	"go.astrophena.name/tools/cmd/boot/internal/env"
+	"go.astrophena.name/tools/cmd/boot/internal/fetch"
+	"go.astrophena.name/tools/cmd/boot/internal/flatpak"
+	"go.astrophena.name/tools/cmd/boot/internal/fs"
+	"go.astrophena.name/tools/cmd/boot/internal/git"
+	"go.astrophena.name/tools/cmd/boot/internal/golang"
+	"go.astrophena.name/tools/cmd/boot/internal/packages"
+	"go.astrophena.name/tools/cmd/boot/internal/program"
+	"go.astrophena.name/tools/cmd/boot/internal/rescue"
+	"go.astrophena.name/tools/cmd/boot/internal/ssh"
+	"go.astrophena.name/tools/cmd/boot/internal/systemd"
 
 	"go.starlark.net/starlarkstruct"
 	"golang.org/x/term"
@@ -74,7 +74,7 @@ func (a *app) Flags(fs *flag.FlagSet) {
 
 func (a *app) Run(ctx context.Context) (err error) {
 	defer func() {
-		if ctx.Err() == context.Canceled {
+		if errors.Is(ctx.Err(), context.Canceled) {
 			err = errors.New("interrupted")
 		}
 	}()
@@ -179,54 +179,49 @@ func (a *app) loadOptions(ctx context.Context, env *cli.Env) error {
 	return nil
 }
 
-func (a *app) engine(env *cli.Env) (*boot.Engine, error) {
+func (a *app) engine(cliEnv *cli.Env) (*boot.Engine, error) {
 	root, err := filepath.Abs(a.workspace)
 	if err != nil {
 		return nil, err
 	}
 
-	home := env.Getenv("HOME")
-	if home == "" {
-		home, err = os.UserHomeDir()
-		if err != nil {
-			return nil, err
-		}
+	home, err := homeDir(cliEnv)
+	if err != nil {
+		return nil, err
 	}
 
 	rt := &boot.Runtime{
 		Root:   root,
 		Home:   home,
-		Getenv: env.Getenv,
-		Stdin:  env.Stdin,
-		Stdout: env.Stdout,
+		Getenv: cliEnv.Getenv,
+		Stdin:  cliEnv.Stdin,
+		Stdout: cliEnv.Stdout,
 	}
 
 	return &boot.Engine{
 		Runtime: rt,
 		Entry:   a.entry,
 		Modules: []*starlarkstruct.Module{
-			bootconsent.Module(rt),
-			bootenv.Module(rt),
-			bootfetch.Module(rt),
-			bootflatpak.Module(rt),
-			bootfs.Module(rt),
-			bootpkg.Module(rt),
-			bootpkg.PacmanModule(rt),
-			bootprogram.Module(rt),
-			bootgit.Module(rt),
-			bootgo.Module(rt),
-			bootrescue.Module(rt),
-			bootssh.Module(rt),
-			bootsystemd.Module(rt),
+			consent.Module(rt),
+			env.Module(rt),
+			fetch.Module(rt),
+			flatpak.Module(rt),
+			fs.Module(rt),
+			packages.Module(rt),
+			packages.PacmanModule(rt),
+			program.Module(rt),
+			git.Module(rt),
+			golang.Module(rt),
+			rescue.Module(rt),
+			ssh.Module(rt),
+			systemd.Module(rt),
 		},
 	}, nil
 }
 
 type multiFlag []string
 
-func (f *multiFlag) String() string {
-	return strings.Join(*f, ",")
-}
+func (f *multiFlag) String() string { return strings.Join(*f, ",") }
 
 func (f *multiFlag) Set(value string) error {
 	*f = append(*f, value)

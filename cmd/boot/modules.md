@@ -35,7 +35,7 @@ directory.
 
 ## `fs`
 
-- `fs.dir(path)` ensures a directory exists.
+- `fs.dir(path)` creates a directory if it does not exist.
 - `fs.symlink(source, target, backup=False)` links `target` to `source`. With
   `backup=True`, it renames an existing target before replacing it.
 - `fs.file(path, content, mode=0o644)` writes a file with the given content and
@@ -74,7 +74,7 @@ directory.
   simulation finds pending changes. Pacman refreshes a separate database and
   warns when an update requires a reboot.
 - `pkg.check_explicit_packages(packages)` warns about manually installed
-  packages missing from the list, when the manager supports that check.
+  packages missing from the list.
 
 ## `pacman`
 
@@ -100,15 +100,16 @@ directory.
 ## `systemd`
 
 - `systemd.system_unit(name, enabled=False, started=False, daemon_reload=False)`
-  ensures a system unit is enabled and/or started. `daemon_reload=True` reloads
-  systemd first when needed.
+  enables and/or starts a system unit. `daemon_reload=True` reloads systemd
+  first when needed.
 - `systemd.user_unit(name, enabled=False, started=False, daemon_reload=False)`
   does the same for a user unit.
 
 ## `git`
 
 - `git.clone(url, dest, revision="")` clones a repository if missing. With
-  `revision`, it checks out that revision as a detached HEAD.
+  `revision`, it checks out that revision as a detached HEAD, updating a clean
+  existing clone if needed.
 - `git.pull(dest)` updates a clean repository with an upstream branch; it skips
   dirty repositories and those without an upstream.
 - `git.sync(url, dest, revision="")` clones or fast-forwards a clean
