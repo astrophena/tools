@@ -45,6 +45,12 @@ func (a *app) Run(ctx context.Context) error {
 	if len(env.Args) != 1 {
 		return fmt.Errorf("%w: exactly one directory argument is required", cli.ErrInvalidArgs)
 	}
+	switch a.sort {
+	case "name", "time", "size", "type":
+	default:
+		return errUnknownSortMode
+	}
+
 	dir := env.Args[0]
 	if realdir, err := filepath.EvalSymlinks(dir); err == nil {
 		dir = realdir
@@ -58,19 +64,23 @@ func (a *app) Run(ctx context.Context) error {
 
 	restrict.DoUnlessTesting(ctx, landlock.RWDirs(dir))
 
-	files, err := fs.ReadDir(root.FS(), ".")
+	entries, err := fs.ReadDir(root.FS(), ".")
 	if err != nil {
 		return err
 	}
+	files := make([]fs.DirEntry, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			files = append(files, entry)
+		}
+	}
+
 	switch a.sort {
 	case "name":
 		// ReadDir already sorts by name.
 	case "time", "size":
 		keys := make(map[string]int64, len(files))
 		for _, f := range files {
-			if f.IsDir() {
-				continue
-			}
 			info, err := f.Info()
 			if err != nil {
 				return err
@@ -88,23 +98,18 @@ func (a *app) Run(ctx context.Context) error {
 		slices.SortStableFunc(files, func(a, b fs.DirEntry) int {
 			return cmp.Compare(filepath.Ext(a.Name()), filepath.Ext(b.Name()))
 		})
-	default:
-		return errUnknownSortMode
 	}
 
 	return a.rename(ctx, root, dir, files)
 }
 
 func (a *app) rename(ctx context.Context, root *os.Root, dir string, files []fs.DirEntry) error {
+	n := a.start
 	for _, d := range files {
-		if d.IsDir() {
-			continue
-		}
-
 		var (
 			ext        = filepath.Ext(d.Name())
 			oldName    = d.Name()
-			newName    = fmt.Sprintf("%d%s", a.start, ext)
+			newName    = fmt.Sprintf("%d%s", n, ext)
 			oldLogPath = filepath.Join(dir, oldName)
 			newLogPath = filepath.Join(dir, newName)
 		)
@@ -112,7 +117,7 @@ func (a *app) rename(ctx context.Context, root *os.Root, dir string, files []fs.
 		switch _, err := root.Stat(newName); {
 		case err == nil:
 			logger.Info(ctx, "file already exists, skipping", slog.String("path", newLogPath))
-			a.start++
+			n++
 			continue
 		case !errors.Is(err, fs.ErrNotExist):
 			return err
@@ -127,7 +132,7 @@ func (a *app) rename(ctx context.Context, root *os.Root, dir string, files []fs.
 			}
 		}
 
-		a.start++
+		n++
 	}
 	return nil
 }

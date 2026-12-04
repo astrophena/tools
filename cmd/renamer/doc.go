@@ -3,16 +3,14 @@
 // license that can be found in the LICENSE.md file.
 
 /*
-Renamer renames files in a specified directory sequentially, starting from a
-given number.
+Renamer renames files in a directory sequentially, starting from a given number.
 
 # Usage
 
 	$ renamer [flags...] <dir>
 
-It sorts the files based on name, time, size, or type before renaming. If a
-file with the new name already exists, it skips the file and continues to the
-next.
+It sorts files by name, time, size, or type before renaming.
+If a file with the new name already exists, it skips the file and continues to the next.
 */
 package main
 

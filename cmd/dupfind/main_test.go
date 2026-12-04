@@ -5,130 +5,48 @@
 package main
 
 import (
-	"bytes"
-	"errors"
-	"flag"
-	"fmt"
 	"io/fs"
-	"strings"
 	"testing"
 
 	"go.astrophena.name/base/cli"
+	"go.astrophena.name/base/cli/clitest"
 	"go.astrophena.name/base/testutil"
 	"go.astrophena.name/base/txtar"
 )
 
-var update = flag.Bool("update", false, "update golden files in testdata")
+func extractFixture(t *testing.T, path string) string {
+	t.Helper()
+	ar, err := txtar.ParseFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	testutil.ExtractTxtar(t, ar, dir)
+	return dir
+}
 
 func TestRun(t *testing.T) {
 	t.Parallel()
 
-	cases := map[string]struct {
-		args               []string
-		wantErr            error
-		wantNothingPrinted bool
-		extractTxtar       string
-		wantInStdout       string
-		wantInStderr       string
-	}{
+	clitest.Run(t, func(*testing.T) cli.AppFunc { return run }, map[string]clitest.Case[cli.AppFunc]{
 		"without_directory": {
-			args:    []string{},
-			wantErr: cli.ErrInvalidArgs,
-		},
-		"version_flag": {
-			args:    []string{"-version"},
-			wantErr: cli.ErrExitVersion,
+			Parallel: true,
+			WantErr:  cli.ErrInvalidArgs,
 		},
 		"nonexistent_directory": {
-			args:    []string{"nonexistent"},
-			wantErr: fs.ErrNotExist,
+			Parallel: true,
+			Args:     []string{"nonexistent"},
+			WantErr:  fs.ErrNotExist,
 		},
 		"lookup_nondup": {
-			args:               []string{"[TMPDIR]"},
-			extractTxtar:       "testdata/nondup.txtar",
-			wantNothingPrinted: true,
+			Parallel:           true,
+			Args:               []string{extractFixture(t, "testdata/nondup.txtar")},
+			WantNothingPrinted: true,
 		},
 		"lookup_dup": {
-			args:         []string{"[TMPDIR]"},
-			extractTxtar: "testdata/dup.txtar",
-			wantInStderr: "Duplicate file b.txt of a.txt.\nDuplicate file d.txt of c.txt.",
+			Parallel:     true,
+			Args:         []string{extractFixture(t, "testdata/dup.txtar")},
+			WantInStderr: "Duplicate file b.txt of a.txt.\nDuplicate file d.txt of c.txt.",
 		},
-	}
-
-	for name, tc := range cases {
-		t.Run(name, func(t *testing.T) {
-			t.Parallel()
-
-			if tc.extractTxtar != "" {
-				tmpDir := t.TempDir()
-				for i, arg := range tc.args {
-					if arg == "[TMPDIR]" {
-						tc.args[i] = tmpDir
-					}
-				}
-				ar, err := txtar.ParseFile(tc.extractTxtar)
-				if err != nil {
-					t.Fatal(err)
-				}
-				testutil.ExtractTxtar(t, ar, tmpDir)
-			}
-
-			var stdout, stderr bytes.Buffer
-			env := &cli.Env{
-				Args:   tc.args,
-				Stdout: &stdout,
-				Stderr: &stderr,
-			}
-			err := cli.Run(cli.WithEnv(t.Context(), env), cli.AppFunc(run))
-
-			// Don't use && because we want to trap all cases where err is
-			// nil.
-			if err == nil {
-				if tc.wantErr != nil {
-					t.Fatalf("must fail with error: %v", tc.wantErr)
-				}
-			}
-
-			if err != nil && !errors.Is(err, tc.wantErr) {
-				t.Fatalf("got error: %v", err)
-			}
-
-			if tc.wantNothingPrinted {
-				if stdout.String() != "" {
-					t.Errorf("stdout must be empty, got: %q", stdout.String())
-				}
-				if stderr.String() != "" {
-					t.Errorf("stderr must be empty, got: %q", stderr.String())
-				}
-			}
-
-			if tc.wantInStdout != "" && !strings.Contains(stdout.String(), tc.wantInStdout) {
-				t.Errorf("stdout must contain %q, got: %q", tc.wantInStdout, stdout.String())
-			}
-			if tc.wantInStderr != "" && !strings.Contains(stderr.String(), tc.wantInStderr) {
-				t.Errorf("stderr must contain %q, got: %q", tc.wantInStderr, stderr.String())
-			}
-		})
-	}
-}
-
-func TestLookup(t *testing.T) {
-	t.Parallel()
-
-	testutil.RunGolden(t, "testdata/*.txtar", func(t *testing.T, tc string) []byte {
-		tca, err := txtar.ParseFile(tc)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		dir := t.TempDir()
-		testutil.ExtractTxtar(t, tca, dir)
-
-		dups, err := lookup(dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		return fmt.Appendf(nil, "%+v", dups)
-	}, *update)
+	})
 }

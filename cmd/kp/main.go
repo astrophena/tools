@@ -74,14 +74,15 @@ func (a *app) Run(ctx context.Context) error {
 		}
 	}
 
+	db, err := open(f, password)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errFailOpen, err)
+	}
+
 	if a.list {
-		db, err := open(f, password)
-		if err != nil {
-			return fmt.Errorf("%w: %v", errFailOpen, err)
-		}
 		for _, g := range db.Content.Root.Groups {
-			for _, e := range g.Entries {
-				if err := printEntry(tmpl, &e, env.Stdout); err != nil {
+			for i := range g.Entries {
+				if err := printEntry(tmpl, &g.Entries[i], env.Stdout); err != nil {
 					return err
 				}
 			}
@@ -89,11 +90,13 @@ func (a *app) Run(ctx context.Context) error {
 		return nil
 	}
 
-	e, err := lookup(f, password, env.Args[1])
-	if err != nil {
-		return err
+	title := env.Args[1]
+	for _, g := range db.Content.Root.Groups {
+		if e := findEntry(g, title); e != nil {
+			return printEntry(tmpl, e, env.Stdout)
+		}
 	}
-	return printEntry(tmpl, e, env.Stdout)
+	return fmt.Errorf("entry %q %w", title, errNotFound)
 }
 
 func printEntry(tmpl *template.Template, e *gokeepasslib.Entry, stdout io.Writer) error {
@@ -101,7 +104,7 @@ func printEntry(tmpl *template.Template, e *gokeepasslib.Entry, stdout io.Writer
 	if err := tmpl.Execute(&buf, e); err != nil {
 		return err
 	}
-	buf.WriteString("\n")
+	buf.WriteByte('\n')
 	_, err := buf.WriteTo(stdout)
 	return err
 }
@@ -118,23 +121,10 @@ func open(r io.Reader, password string) (*gokeepasslib.Database, error) {
 	return db, nil
 }
 
-func lookup(r io.Reader, password string, entry string) (*gokeepasslib.Entry, error) {
-	db, err := open(r, password)
-	if err != nil {
-		return nil, err
-	}
-	for _, g := range db.Content.Root.Groups {
-		if e := findEntry(g, entry); e != nil {
-			return e, nil
-		}
-	}
-	return nil, fmt.Errorf("entry %q %w", entry, errNotFound)
-}
-
 func findEntry(g gokeepasslib.Group, title string) *gokeepasslib.Entry {
-	for _, e := range g.Entries {
-		if e.GetTitle() == title {
-			return &e
+	for i := range g.Entries {
+		if g.Entries[i].GetTitle() == title {
+			return &g.Entries[i]
 		}
 	}
 	for _, sg := range g.Groups {

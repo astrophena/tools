@@ -94,15 +94,14 @@ func (a *app) Run(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		defer f.Close()
 
-		if format, typ, err := tag.Identify(f); typ == "" || format == "" {
+		if format, typ, _ := tag.Identify(f); typ == "" || format == "" {
+			f.Close()
 			return nil
-		} else if err != nil {
-			return fmt.Errorf("identify %q: %w", path, err)
 		}
 
 		m, err := tag.ReadFrom(f)
+		f.Close()
 		if err != nil {
 			return fmt.Errorf("read tags from %q: %w", path, err)
 		}

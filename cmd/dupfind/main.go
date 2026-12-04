@@ -73,7 +73,8 @@ func lookup(dir string) ([]dup, error) {
 			return nil
 		}
 
-		f, err := root.Open(filepath.FromSlash(path))
+		rel := filepath.FromSlash(path)
+		f, err := root.Open(rel)
 		if err != nil {
 			return err
 		}
@@ -87,16 +88,15 @@ func lookup(dir string) ([]dup, error) {
 		var sum [sha256.Size]byte
 		h.Sum(sum[:0])
 
-		prev, hasDup := hashes[sum]
-		if hasDup {
+		if prev, ok := hashes[sum]; ok {
 			dups = append(dups, dup{
-				cur:  filepath.FromSlash(path),
-				prev: filepath.FromSlash(prev),
+				cur:  rel,
+				prev: prev,
 			})
 			return nil
 		}
 
-		hashes[sum] = path
+		hashes[sum] = rel
 		return nil
 	}); err != nil {
 		return nil, err
