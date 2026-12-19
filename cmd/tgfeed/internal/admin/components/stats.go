@@ -15,78 +15,27 @@ import (
 	"go.astrophena.name/tools/cmd/tgfeed/internal/stats"
 )
 
-type feedDisplay struct {
-	Name, Note, Value string
-}
-
-func selectedIndex(p StatsProps) int {
-	for i, run := range p.Runs {
-		if run.StartedAtUnix == p.SelectedAt {
-			return i
-		}
-	}
-	return 0
-}
-
 func previousRun(p StatsProps) (stats.RunSummary, bool) {
-	if len(p.Runs) < 2 {
+	if p.Index+1 >= len(p.Runs) {
 		return stats.RunSummary{}, false
 	}
-	return p.Runs[1], true
+	return p.Runs[p.Index+1], true
 }
 
-func runContextLabel(p StatsProps) string {
-	if p.SelectedAt != 0 {
-		return "Pinned run"
-	}
-	return "Latest run"
-}
-
-func mapFeeds(feeds []stats.FeedStats, fn func(stats.FeedStats) feedDisplay) []feedDisplay {
-	items := make([]feedDisplay, len(feeds))
-	for i, f := range feeds {
-		items[i] = fn(f)
-	}
-	return items
-}
-
-func slowFeeds(run *stats.Run) []feedDisplay {
-	if run == nil {
-		return nil
-	}
-	return mapFeeds(run.TopSlowestFeeds, func(f stats.FeedStats) feedDisplay {
-		return feedDisplay{
-			Name:  f.URL,
-			Note:  fmt.Sprintf("Status class: %d", f.LastStatusClass),
-			Value: formatDuration(f.FetchDuration),
+// The store keeps only the top feeds in each ranking. A feed can appear in all three.
+func problemFeeds(r *stats.Run) []stats.FeedStats {
+	var feeds []stats.FeedStats
+	seen := make(map[string]bool)
+	for _, group := range [][]stats.FeedStats{r.TopErrorFeeds, r.TopSlowestFeeds, r.TopNewItemFeeds} {
+		for _, f := range group {
+			if seen[f.URL] || (f.Failures == 0 && f.Retries == 0 && f.LastStatusClass < 4) {
+				continue
+			}
+			seen[f.URL] = true
+			feeds = append(feeds, f)
 		}
-	})
-}
-
-func errorFeeds(run *stats.Run) []feedDisplay {
-	if run == nil {
-		return nil
 	}
-	return mapFeeds(run.TopErrorFeeds, func(f stats.FeedStats) feedDisplay {
-		return feedDisplay{
-			Name:  f.URL,
-			Note:  fmt.Sprintf("Failures: %d · Retries: %d", f.Failures, f.Retries),
-			Value: strconv.Itoa(f.Failures),
-		}
-	})
-}
-
-func itemFeeds(run *stats.Run) []feedDisplay {
-	if run == nil {
-		return nil
-	}
-	return mapFeeds(run.TopNewItemFeeds, func(f stats.FeedStats) feedDisplay {
-		return feedDisplay{
-			Name:  f.URL,
-			Note:  fmt.Sprintf("Retries: %d", f.Retries),
-			Value: fmt.Sprintf("%d items", f.ItemsEnqueued),
-		}
-	})
+	return feeds
 }
 
 func healthyFeeds(run stats.RunSummary) int { return run.SuccessFeeds + run.NotModifiedFeeds }
@@ -98,26 +47,6 @@ func percent(part, total int) float64 {
 	return float64(part) / float64(total) * 100
 }
 
-func health(runs []stats.RunSummary) (string, string, string) {
-	if len(runs) == 0 {
-		return "No data", "unknown", "No persisted run snapshots are available yet."
-	}
-	run := runs[0]
-	if run.TotalFeeds <= 0 {
-		return "Idle", "unknown", "Latest run processed zero feeds."
-	}
-	healthy := healthyFeeds(run)
-	rate := percent(healthy, run.TotalFeeds)
-	delivery := percent(run.MessagesSent, run.MessagesAttempted)
-	if rate >= 98 && run.FailedFeeds == 0 {
-		return "Healthy", "healthy", fmt.Sprintf("Healthy feeds: %d/%d (%.1f%%) · Delivery: %s", healthy, run.TotalFeeds, rate, formatPercent(delivery, run.MessagesAttempted > 0))
-	}
-	if rate >= 90 {
-		return "Degraded", "degraded", fmt.Sprintf("Healthy feeds: %d/%d (%.1f%%) · Failures: %d", healthy, run.TotalFeeds, rate, run.FailedFeeds)
-	}
-	return "Failing", "failing", fmt.Sprintf("Healthy feeds: %d/%d (%.1f%%) · Failures: %d", healthy, run.TotalFeeds, rate, run.FailedFeeds)
-}
-
 func signedDelta(increased, betterHigher bool, magnitude string) (string, string) {
 	sign := "-"
 	if increased {
@@ -127,23 +56,23 @@ func signedDelta(increased, betterHigher bool, magnitude string) (string, string
 	if increased == betterHigher {
 		tone = "good"
 	}
-	return sign + magnitude + " vs prev run", tone
+	return sign + magnitude, tone
 }
 
 func delta(latest, previous float64, hasPrevious bool, betterHigher bool, precision int, unit string) (string, string) {
 	if !hasPrevious {
-		return "vs prev run: n/a", "neutral"
+		return "n/a", "neutral"
 	}
 	diff := latest - previous
 	if math.Abs(diff) < 0.0001 {
-		return "no change vs prev run", "neutral"
+		return "—", "neutral"
 	}
 	return signedDelta(diff > 0, betterHigher, fmt.Sprintf("%.*f%s", precision, math.Abs(diff), unit))
 }
 
 func memoryDelta(latest, previous uint64, hasPrevious bool) (string, string) {
 	if !hasPrevious {
-		return "vs prev run: n/a", "neutral"
+		return "n/a", "neutral"
 	}
 	increased := latest > previous
 	var diff uint64
@@ -153,17 +82,17 @@ func memoryDelta(latest, previous uint64, hasPrevious bool) (string, string) {
 		diff = previous - latest
 	}
 	if diff < 1024 {
-		return "no change vs prev run", "neutral"
+		return "—", "neutral"
 	}
 	return signedDelta(increased, false, humanfmt.Bytes(diff))
 }
 
 func durationDelta(latest, previous time.Duration, hasPrevious bool) (string, string) {
 	if !hasPrevious {
-		return "vs prev run: n/a", "neutral"
+		return "n/a", "neutral"
 	}
 	if latest == previous {
-		return "no change vs prev run", "neutral"
+		return "—", "neutral"
 	}
 	increased := latest > previous
 	diff := previous - latest
@@ -173,7 +102,7 @@ func durationDelta(latest, previous time.Duration, hasPrevious bool) (string, st
 	return signedDelta(increased, false, formatDuration(diff))
 }
 
-func statsURL(startedAt int64, autoRefresh, details bool) string {
+func statsURL(startedAt int64, autoRefresh bool, view string) string {
 	query := url.Values{}
 	if startedAt != 0 {
 		query.Set("started_at_unix", strconv.FormatInt(startedAt, 10))
@@ -181,8 +110,11 @@ func statsURL(startedAt int64, autoRefresh, details bool) string {
 	if autoRefresh {
 		query.Set("auto_refresh", "true")
 	}
-	if details {
+	switch view {
+	case "charts":
 		query.Set("details", "true")
+	case "history":
+		query.Set("view", "history")
 	}
 	if encoded := query.Encode(); encoded != "" {
 		return "/stats?" + encoded

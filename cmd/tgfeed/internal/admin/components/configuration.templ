@@ -4,9 +4,13 @@
 
 package components
 
-// Configuration renders the form containing all editable resources.
+// Configuration renders the form containing both editable files.
 templ Configuration(p ConfigurationProps) {
-	<form id="configuration-form" class="column" method="post" action="/config">
+	<form id="configuration-form" method="post" action="/config" hx-swap="outerHTML">
+		<div class="actions" hx-target={ "#" + FragmentDashboardContent }>
+			<a href="/config" hx-get="/config">Reload all</a>
+			<button type="submit" hx-post="/config">Save all</button>
+		</div>
 		@Editor(p.Config, FragmentConfigPanel)
 		@Editor(p.ErrorTemplate, FragmentErrorPanel)
 	</form>
@@ -15,21 +19,16 @@ templ Configuration(p ConfigurationProps) {
 // Editor renders one text resource with native and HTMX save controls.
 templ Editor(p EditorProps, fragment string) {
 	@templ.Fragment(fragment) {
-		<section id={ fragment } class="panel editor-panel" data-editor-panel>
-			<header class="panel-header">
-				<div><h2>{ p.Title }</h2><p>{ p.Description }</p></div>
-				<div class="status-cluster">
-					<span class={ "pill", templ.KV("pill-warning", p.Value != p.Baseline) } data-editor-status>{ editorStatus(p) }</span>
-					<span class="pill pill-subtle">{ p.Language }</span>
-				</div>
+		<section id={ fragment } hx-target={ "#" + fragment }>
+			<header class="actions">
+				<h2><label for={ p.ID }>{ p.Title }</label></h2>
+				<span data-editor-status role="status">{ editorStatus(p) }</span>
+				<a href="/config" hx-get="/config">Reload</a>
+				<button type="submit" formaction={ p.SaveURL } formmethod="post" hx-post={ p.SaveURL } hx-params={ p.Name } data-editor-save>Save</button>
 			</header>
-			<div class="panel-actions">
-				<a class="button button-ghost" href="/config" hx-get="/config" hx-target={ "#" + fragment } hx-swap="outerHTML">Reload</a>
-				<button class="button button-solid" type="submit" formaction={ p.SaveURL } formmethod="post" hx-post={ p.SaveURL } hx-include={ "#" + p.ID } hx-target={ "#" + fragment } hx-swap="outerHTML" disabled?={ p.Value == p.Baseline } data-editor-save>Save</button>
-			</div>
 			<textarea id={ p.ID } class="editor" name={ p.Name } placeholder={ p.Placeholder } data-code-editor data-baseline={ p.Baseline } data-error={ p.Error }>{ p.Value }</textarea>
 			if p.Error != "" {
-				<p class="message message-error">{ p.Error }</p>
+				<p class="notice error" role="alert">{ p.Error }</p>
 			}
 		</section>
 	}

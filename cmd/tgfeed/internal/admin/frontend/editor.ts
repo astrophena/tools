@@ -14,6 +14,7 @@ import {
   syntaxHighlighting,
 } from "@codemirror/language";
 import {
+  Compartment,
   EditorState,
   RangeSetBuilder,
   StateEffect,
@@ -37,6 +38,20 @@ import { oneDark } from "@codemirror/theme-one-dark";
 import { defineElementExtension } from "./htmx.ts";
 
 const editors = new WeakMap<HTMLTextAreaElement, EditorView>();
+
+const dark = matchMedia("(prefers-color-scheme: dark)");
+const theme = new Compartment();
+dark.addEventListener("change", () => {
+  for (
+    const textarea of document.querySelectorAll<HTMLTextAreaElement>(
+      "textarea[data-code-editor]",
+    )
+  ) {
+    editors.get(textarea)?.dispatch({
+      effects: theme.reconfigure(dark.matches ? oneDark : []),
+    });
+  }
+});
 
 const completionOptions = [
   "feed",
@@ -130,11 +145,9 @@ function updateDirtyState(
   baseline: string,
 ): void {
   const dirty = textarea.value !== baseline;
-  textarea.dataset.dirty = String(dirty);
   if (panel) panel.dataset.dirty = String(dirty);
   if (status) {
-    status.textContent = dirty ? "Unsaved" : "Synced";
-    status.classList.toggle("pill-warning", dirty);
+    status.textContent = dirty ? "Unsaved" : "Saved";
   }
   if (save) save.disabled = !dirty;
 }
@@ -161,7 +174,7 @@ function showInlineError(view: EditorView, value: string | undefined): void {
 
 function initialize(textarea: HTMLTextAreaElement): void {
   if (editors.has(textarea)) return;
-  const panel = textarea.closest<HTMLElement>("[data-editor-panel]");
+  const panel = textarea.closest("section");
   const status = panel?.querySelector<HTMLElement>("[data-editor-status]") ??
     null;
   const save = panel?.querySelector<HTMLButtonElement>("[data-editor-save]") ??
@@ -188,7 +201,10 @@ function initialize(textarea: HTMLTextAreaElement): void {
         bracketMatching(),
         closeBrackets(),
         python(),
-        oneDark,
+        theme.of(dark.matches ? oneDark : []),
+        EditorView.contentAttributes.of({
+          "aria-label": textarea.labels?.[0]?.textContent ?? textarea.name,
+        }),
         EditorView.lineWrapping,
         EditorState.tabSize.of(4),
         autocompletion({ override: [completions] }),

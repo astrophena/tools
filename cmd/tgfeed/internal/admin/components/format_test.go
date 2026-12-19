@@ -85,35 +85,35 @@ func TestMemoryDelta(t *testing.T) {
 	}{
 		"no_previous_run": {
 			latest:     1024,
-			wantChange: "vs prev run: n/a",
+			wantChange: "n/a",
 			wantTone:   "neutral",
 		},
 		"unchanged": {
 			latest:      1024,
 			previous:    1024,
 			hasPrevious: true,
-			wantChange:  "no change vs prev run",
+			wantChange:  "—",
 			wantTone:    "neutral",
 		},
 		"sub_kibibyte_change": {
 			latest:      2047,
 			previous:    1024,
 			hasPrevious: true,
-			wantChange:  "no change vs prev run",
+			wantChange:  "—",
 			wantTone:    "neutral",
 		},
 		"increase": {
 			latest:      7 * 1024 * 1024,
 			previous:    1024 * 1024,
 			hasPrevious: true,
-			wantChange:  "+6 MiB vs prev run",
+			wantChange:  "+6 MiB",
 			wantTone:    "bad",
 		},
 		"decrease": {
 			latest:      1536,
 			previous:    4096,
 			hasPrevious: true,
-			wantChange:  "-2.5 KiB vs prev run",
+			wantChange:  "-2.5 KiB",
 			wantTone:    "good",
 		},
 	}
@@ -140,35 +140,35 @@ func TestDurationDelta(t *testing.T) {
 	}{
 		"no_previous_run": {
 			latest:     time.Second,
-			wantChange: "vs prev run: n/a",
+			wantChange: "n/a",
 			wantTone:   "neutral",
 		},
 		"unchanged": {
 			latest:      time.Second,
 			previous:    time.Second,
 			hasPrevious: true,
-			wantChange:  "no change vs prev run",
+			wantChange:  "—",
 			wantTone:    "neutral",
 		},
 		"millisecond_increase": {
 			latest:      1500 * time.Millisecond,
 			previous:    time.Second,
 			hasPrevious: true,
-			wantChange:  "+500 ms vs prev run",
+			wantChange:  "+500 ms",
 			wantTone:    "bad",
 		},
 		"second_increase": {
 			latest:      3500 * time.Millisecond,
 			previous:    time.Second,
 			hasPrevious: true,
-			wantChange:  "+2.5 s vs prev run",
+			wantChange:  "+2.5 s",
 			wantTone:    "bad",
 		},
 		"minute_decrease": {
 			latest:      time.Minute,
 			previous:    6 * time.Minute,
 			hasPrevious: true,
-			wantChange:  "-5m 0s vs prev run",
+			wantChange:  "-5m 0s",
 			wantTone:    "good",
 		},
 	}

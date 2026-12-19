@@ -18,31 +18,8 @@ const localDateTimeFormat = new Intl.DateTimeFormat(undefined, {
 });
 
 function refreshPageMetadata(root: ParentNode = document): void {
-  // Tab swaps replace only #dashboard-content; sync shell controls here.
-  const content = document.getElementById("dashboard-content");
-  const title = content?.dataset.pageTitle;
+  const title = document.getElementById("dashboard-content")?.dataset.pageTitle;
   if (title) document.title = title;
-  const route = content?.dataset.route;
-  if (route) {
-    const isStats = route === "stats";
-    const path = isStats ? "/stats" : "/config";
-    document.querySelectorAll<HTMLElement>(".tab-nav .tab-button").forEach(
-      (button) => {
-        button.classList.toggle(
-          "active",
-          button.getAttribute("hx-get") === path,
-        );
-      },
-    );
-    const refresh = document.getElementById("refresh-all");
-    if (refresh) {
-      refresh.setAttribute("hx-get", path);
-      refresh.setAttribute("href", path);
-      refresh.textContent = isStats ? "Refresh stats" : "Reload all";
-    }
-    const save = document.getElementById("save-all");
-    if (save) save.hidden = route !== "configuration";
-  }
   root.querySelectorAll<HTMLElement>("time[data-local-time]").forEach(
     (element) => {
       const date = new Date(element.getAttribute("datetime") ?? "");
@@ -60,27 +37,13 @@ function hasUnsavedChanges(root: ParentNode = document): boolean {
     );
 }
 
-function discardedEditorScope(element: HTMLElement): ParentNode | null {
-  if (element.matches("#refresh-all, .tab-nav .tab-button")) return document;
-  if (element.matches(".panel-actions .button-ghost")) {
-    return element.closest("[data-editor-panel]");
-  }
-  return null;
-}
-
-type HtmxConfirmDetail = {
-  elt: HTMLElement;
-  issueRequest: (skipConfirmation?: boolean) => void;
-};
-
 document.addEventListener("htmx:confirm", (event) => {
-  const detail = (event as CustomEvent<HtmxConfirmDetail>).detail;
-  if (!detail?.elt) return;
-  const scope = discardedEditorScope(detail.elt);
-  if (!scope || !hasUnsavedChanges(scope)) return;
-  event.preventDefault();
-  if (globalThis.confirm("Discard unsaved changes?")) {
-    detail.issueRequest(true);
+  const { verb, target } = (event as CustomEvent).detail;
+  if (
+    verb === "get" && hasUnsavedChanges(target) &&
+    !globalThis.confirm("Discard unsaved changes?")
+  ) {
+    event.preventDefault();
   }
 });
 
@@ -136,7 +99,7 @@ const preloadEvents = ["pointerover", "pointerdown", "focusin"] as const;
 
 function preloadEditorForConfiguration(event: Event): void {
   const target = event.target as Element | null;
-  if (!target?.closest('.tab-nav [hx-get="/config"]')) return;
+  if (!target?.closest('nav [hx-get="/config"]')) return;
   for (const name of preloadEvents) {
     document.removeEventListener(name, preloadEditorForConfiguration);
   }
@@ -151,22 +114,6 @@ function liveSwapRoot(event: Event): ParentNode {
   return document.getElementById(target.id) ?? document;
 }
 
-let progressTimer: number | undefined;
-
-document.addEventListener("htmx:afterRequest", () => {
-  const bar = document.querySelector<HTMLElement>(".htmx-progress-bar");
-  if (!bar) return;
-  clearTimeout(progressTimer);
-  bar.style.transition = "width 0.2s ease, opacity 0.4s ease 0.2s";
-  bar.style.width = "100%";
-  bar.style.opacity = "0";
-  progressTimer = setTimeout(() => {
-    bar.style.width = "";
-    bar.style.opacity = "";
-    bar.style.transition = "";
-  }, 600);
-});
-
 document.addEventListener("htmx:afterSwap", (event) => {
   enhance(liveSwapRoot(event));
 });
@@ -175,20 +122,3 @@ for (const name of preloadEvents) {
   document.addEventListener(name, preloadEditorForConfiguration);
 }
 document.addEventListener("DOMContentLoaded", () => enhance());
-
-document.addEventListener("toggle", (event) => {
-  const details = event.target as HTMLDetailsElement;
-  if (!details.matches("details[data-stats-details]")) return;
-  const url = new URL(location.href);
-  if (details.open) url.searchParams.set("details", "true");
-  else url.searchParams.delete("details");
-  history.replaceState(history.state, "", url);
-}, true);
-
-document.addEventListener("htmx:configRequest", (event) => {
-  const details = document.querySelector<HTMLDetailsElement>(
-    "details[data-stats-details]",
-  );
-  if (!details?.open) return;
-  (event as CustomEvent).detail.parameters.set("details", "true");
-});

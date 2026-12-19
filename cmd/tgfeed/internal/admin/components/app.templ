@@ -4,61 +4,38 @@
 
 package components
 
-// AppShell renders the stable header, navigation, and active dashboard body.
-templ AppShell(p PageProps) {
-	<div id={ FragmentAppShell } class="app-shell">
-		<header class="panel hero">
-			<div class="hero-title">
-				<div class="hero-brand">
-					<img class="hero-logo" src={ "/" + p.Logo } alt="tgfeed logo"/>
-					<div><p class="eyebrow">tgfeed</p><h1>Admin Dashboard</h1></div>
-				</div>
-				<p class="subtitle">Inspect run metrics and edit tgfeed configuration from one place.</p>
-			</div>
-			<div class="hero-actions">
-				<a id="refresh-all" class="button button-ghost" href={ routeURL(p.Route) } hx-get={ routeURL(p.Route) } hx-target={ "#" + FragmentDashboardContent } hx-swap="outerHTML">
-					if p.Route == RouteStats {
-						Refresh stats
-					} else {
-						Reload all
-					}
-				</a>
-				<button
-					id="save-all"
-					class="button button-solid"
-					type="submit"
-					form="configuration-form"
-					hx-post="/config"
-					hx-include="#configuration-form"
-					hx-target={ "#" + FragmentDashboardContent }
-					hx-swap="outerHTML"
-					hidden?={ p.Route != RouteConfiguration }
-				>Save all</button>
-			</div>
-		</header>
-		<nav class="tab-nav" aria-label="Dashboard sections">
-			<a href="/stats" class={ "tab-button", templ.KV("active", p.Route == RouteStats) } hx-get="/stats" hx-target={ "#" + FragmentDashboardContent } hx-swap="outerHTML" hx-push-url="true">Stats</a>
-			<a href="/config" class={ "tab-button", templ.KV("active", p.Route == RouteConfiguration) } hx-get="/config" hx-target={ "#" + FragmentDashboardContent } hx-swap="outerHTML" hx-push-url="true">Configuration</a>
-		</nav>
-		@DashboardContent(p)
-	</div>
-}
-
-// DashboardContent renders the fragment replaced when switching sections.
+// DashboardContent renders the fragment replaced when switching pages.
 templ DashboardContent(p PageProps) {
 	@templ.Fragment(FragmentDashboardContent) {
-		<div id={ FragmentDashboardContent } data-route={ p.Route } data-page-title={ pageTitle(p.Title) }>
+		<main id={ FragmentDashboardContent } data-page-title={ pageTitle(p.Title) }>
+			<header class="masthead">
+				<h1><img src={ "/" + p.Logo } alt="" width="40" height="40"/>tgfeed</h1>
+				<nav aria-label="Primary" hx-target={ "#" + FragmentDashboardContent } hx-swap="outerHTML" hx-push-url="true">
+					<a
+						href="/stats"
+						hx-get="/stats"
+						if p.Stats != nil {
+							aria-current="page"
+						}
+					>Stats</a>
+					<a
+						href="/config"
+						hx-get="/config"
+						if p.Configuration != nil {
+							aria-current="page"
+						}
+					>Configuration</a>
+				</nav>
+			</header>
 			if p.Banner != "" {
-				<p class="message message-banner">{ p.Banner }</p>
+				<p class="notice" role="status">{ p.Banner }</p>
 			}
-			<main class="dashboard-grid">
-				if p.Route == RouteStats && p.Stats != nil {
-					@Stats(*p.Stats)
-				}
-				if p.Route == RouteConfiguration && p.Configuration != nil {
-					@Configuration(*p.Configuration)
-				}
-			</main>
-		</div>
+			if p.Stats != nil {
+				@Stats(*p.Stats)
+			}
+			if p.Configuration != nil {
+				@Configuration(*p.Configuration)
+			}
+		</main>
 	}
 }

@@ -58,12 +58,13 @@ func TestChartJSON(t *testing.T) {
 		want  []string
 	}{
 		"latency_trend": {
-			chart: latencyTrendChart(StatsProps{Runs: []stats.RunSummary{timelineRun}}),
+			chart: latencyTrendChart(StatsProps{Runs: []stats.RunSummary{timelineRun}, View: "charts"}),
 			want: []string{
 				`"preset":"seconds"`,
-				`"label":"Fetch p50","data":[1]`,
-				`"label":"Fetch p99","data":[3]`,
-				`"select_urls":["/stats?started_at_unix=42"]`,
+				`"selected":0`,
+				`"label":"p50","data":[1]`,
+				`"label":"p99","data":[3]`,
+				`"select_urls":["/stats?details=true\u0026started_at_unix=42"]`,
 			},
 		},
 		"request_phases": {
@@ -71,7 +72,6 @@ func TestChartJSON(t *testing.T) {
 			want: []string{
 				`"labels":["DNS","TCP","TLS","Request write","Response wait","Body read"]`,
 				`"data":[0.125,0,0,0,0,0]`,
-				`"backgroundColor":"rgba(111, 225, 183, 0.72)"`,
 			},
 		},
 		"item_disposition": {
@@ -101,7 +101,6 @@ func TestChartJSON(t *testing.T) {
 			want: []string{
 				`"labels":["2xx","3xx","4xx","5xx"]`,
 				`"data":[8,0,1,0]`,
-				`"backgroundColor":["#6de2b7","#72d7f6","#f0be6e","#ff8e95"]`,
 			},
 		},
 	}

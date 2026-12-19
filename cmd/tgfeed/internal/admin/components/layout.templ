@@ -11,16 +11,15 @@ templ Page(p PageProps) {
 		<head>
 			<meta charset="utf-8"/>
 			<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+			<meta name="color-scheme" content="light dark"/>
 			<title>{ pageTitle(p.Title) }</title>
 			<link rel="stylesheet" href={ "/" + p.CSS }/>
-			<link rel="icon" href={ "/" + p.Icon }/>
+			<link rel="icon" type="image/svg+xml" sizes="any" href={ "/" + p.Logo }/>
 			<script type="module" src={ "/" + p.JS }></script>
 		</head>
-		<body hx-ext="chart,code-editor" hx-indicator=".htmx-progress-bar">
+		<body hx-history="false" hx-ext="chart,code-editor" hx-indicator=".htmx-progress-bar">
 			<div class="htmx-progress-bar"></div>
-			<div id="root">
-				@AppShell(p)
-			</div>
+			@DashboardContent(p)
 		</body>
 	</html>
 }

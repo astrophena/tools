@@ -12,41 +12,35 @@ import (
 )
 
 const (
-	FragmentAppShell         = "app-shell"
 	FragmentDashboardContent = "dashboard-content"
 	FragmentStatsContent     = "stats-content"
 	FragmentConfigPanel      = "config-panel"
 	FragmentErrorPanel       = "error-template-panel"
 )
 
-// Route identifies a dashboard section.
-type Route string
-
-const (
-	RouteStats         Route = "stats"
-	RouteConfiguration Route = "configuration"
-)
-
 // PageProps holds state for rendering an admin page.
 type PageProps struct {
 	Title         string
-	Route         Route
 	Banner        string
 	JS            string
 	CSS           string
-	Icon          string
 	Logo          string
 	Stats         *StatsProps
 	Configuration *ConfigurationProps
 }
 
+// HistoryLimit is the number of runs shown on the latency chart.
+const HistoryLimit = 20
+
 // StatsProps holds data for the statistics dashboard.
 type StatsProps struct {
-	Runs        []stats.RunSummary
+	Runs        []stats.RunSummary // newest first
+	Latest      time.Time          // newest completed run, even outside the displayed history
+	Index       int                // position of the active run in Runs
 	Active      *stats.Run
 	SelectedAt  int64 // 0 tracks the latest run
 	AutoRefresh bool
-	DetailsOpen bool
+	View        string // "history", "charts", or empty for feeds
 	RefreshedAt time.Time
 	Error       string
 }
@@ -62,9 +56,7 @@ type EditorProps struct {
 	ID          string
 	Name        string
 	Title       string
-	Description string
 	Placeholder string
-	Language    string
 	Value       string
 	Baseline    string
 	Error       string
@@ -73,16 +65,9 @@ type EditorProps struct {
 
 func pageTitle(title string) string { return title + " · tgfeed" }
 
-func routeURL(route Route) string {
-	if route == RouteConfiguration {
-		return "/config"
-	}
-	return "/stats"
-}
-
 func editorStatus(p EditorProps) string {
 	if p.Value != p.Baseline {
 		return "Unsaved"
 	}
-	return "Synced"
+	return "Saved"
 }

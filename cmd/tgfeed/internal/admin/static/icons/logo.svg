@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="#edb879">
+  <title>tgfeed</title>
+  <g stroke="#29232b" stroke-width="3" stroke-linejoin="round"
+    stroke-linecap="round">
+    <circle cx="15" cy="15" r="12" />
+    <circle cx="49" cy="15" r="12" />
+    <g fill="#e68277" stroke="none">
+      <circle cx="15" cy="15" r="7" />
+      <circle cx="49" cy="15" r="7" />
+    </g>
+    <path d="M10 35C10 22 17 10 32 10S54 22 54 35Q54 47 32 48Q10 47 10 35Z" />
+    <ellipse cx="32" cy="35" rx="14" ry="9" fill="#fff1d2" stroke="none" />
+    <path d="M12 25 7 22M52 25l5-3M29 26q3-3 6 0" fill="none" />
+    <g fill="#fff8e9">
+      <circle cx="21" cy="26" r="8.5" />
+      <circle cx="43" cy="26" r="8.5" />
+    </g>
+    <g fill="#29232b" stroke="none">
+      <ellipse cx="23" cy="28" rx="3" ry="4" />
+      <ellipse cx="41" cy="28" rx="3" ry="4" />
+      <path d="M28 34c0-3 8-3 8 0 0 1.5-2.5 4-4 4s-4-2.5-4-4Z" />
+    </g>
+    <path fill="#447ab0" d="M32 41 6 35l3 21 23 5 23-5 3-21Z" />
+    <path d="M32 41v20" />
+    <g stroke="#fff" fill="none">
+      <path d="M17 43a10 10 0 0 1 9 10M17 48a5 5 0 0 1 4 5" />
+      <circle cx="16.5" cy="52.5" r="1.5" fill="#fff" stroke="none" />
+      <path d="m38 46 12-3m-12 8 9-2" />
+    </g>
+    <path
+      d="M8 42a5 5 0 0 0 0 10h1a5 5 0 0 0 0-10ZM56 42a5 5 0 0 1 0 10h-1a5 5 0 0 1 0-10Z" />
+  </g>
+</svg>

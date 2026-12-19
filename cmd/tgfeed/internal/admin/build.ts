@@ -20,6 +20,7 @@ await esbuild.build({
 
 await esbuild.build({
   entryPoints: ["styles/app.css"],
+  external: ["/static/fonts/*"],
   bundle: true,
   outdir: "static/css",
   entryNames: "app.min",

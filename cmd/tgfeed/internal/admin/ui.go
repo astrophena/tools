@@ -16,6 +16,7 @@ import (
 
 	"go.astrophena.name/base/web"
 	"go.astrophena.name/tools/cmd/tgfeed/internal/admin/components"
+	"go.astrophena.name/tools/cmd/tgfeed/internal/stats"
 
 	"github.com/a-h/templ"
 )
@@ -26,7 +27,7 @@ type ui struct {
 }
 
 func (u *ui) handleStats(w http.ResponseWriter, r *http.Request) {
-	p := u.page(r.Context(), "Stats", components.RouteStats)
+	p := u.page(r.Context(), "Stats")
 	query, err := parseStatsQuery(r)
 	if err != nil {
 		p.Stats = &components.StatsProps{
@@ -42,7 +43,7 @@ func (u *ui) handleStats(w http.ResponseWriter, r *http.Request) {
 type statsQuery struct {
 	SelectedAt  *int64
 	AutoRefresh bool
-	DetailsOpen bool
+	View        string
 }
 
 func parseStatsQuery(r *http.Request) (statsQuery, error) {
@@ -58,49 +59,66 @@ func parseStatsQuery(r *http.Request) (statsQuery, error) {
 	if err != nil {
 		return statsQuery{}, err
 	}
+	var view string
+	if detailsOpen {
+		view = "charts"
+	} else if r.URL.Query().Get("view") == "history" {
+		view = "history"
+	}
 	return statsQuery{
 		SelectedAt:  selectedAt,
 		AutoRefresh: autoRefresh,
-		DetailsOpen: detailsOpen,
+		View:        view,
 	}, nil
 }
 
 func (u *ui) loadStats(ctx context.Context, query statsQuery) *components.StatsProps {
 	props := &components.StatsProps{
 		AutoRefresh: query.AutoRefresh,
-		DetailsOpen: query.DetailsOpen,
+		View:        query.View,
 		RefreshedAt: time.Now(),
 	}
-	runs, err := u.api.statsStore.ListRunSummaries(ctx, 100, nil)
-	if err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			props.Error = fmt.Sprintf("failed to read stats: %v", err)
-		}
-		return props
-	}
-	props.Runs = runs
-
-	var startedAt int64
 	if query.SelectedAt != nil {
-		startedAt = *query.SelectedAt
-		props.SelectedAt = startedAt
-	} else if len(runs) > 0 {
-		startedAt = runs[0].StartedAtUnix
-	}
-	if startedAt == 0 {
-		return props
+		props.SelectedAt = *query.SelectedAt
 	}
 
-	loaded, err := u.api.statsStore.RunByStartedAt(ctx, startedAt)
-	switch {
-	case err == nil:
-		props.Active = loaded
-	case errors.Is(err, sql.ErrNoRows) || errors.Is(err, fs.ErrNotExist):
-		if query.SelectedAt != nil {
-			props.Error = fmt.Sprintf("failed to read stats: selected run %d is no longer available", startedAt)
-		}
-	default:
+	// Keep the run being viewed in both the history and the trend, with
+	// one extra summary for comparison at the oldest visible point.
+	runs, err := u.api.statsStore.ListRunSummaries(ctx, components.HistoryLimit+1, nil)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		props.Error = fmt.Sprintf("failed to read stats: %v", err)
+		return props
+	}
+	startedAt := props.SelectedAt
+	if len(runs) > 0 {
+		props.Latest = runs[0].StartTime
+		if startedAt == 0 {
+			startedAt = runs[0].StartedAtUnix
+		}
+	} else if startedAt == 0 {
+		return props
+	}
+	if len(runs) > components.HistoryLimit && startedAt < runs[components.HistoryLimit-1].StartedAtUnix {
+		before := startedAt + 1
+		runs, err = u.api.statsStore.ListRunSummaries(ctx, components.HistoryLimit+1, &before)
+		if err != nil {
+			props.Error = fmt.Sprintf("failed to read stats: %v", err)
+			return props
+		}
+	}
+	props.Index = slices.IndexFunc(runs, func(r stats.RunSummary) bool {
+		return r.StartedAtUnix == startedAt
+	})
+	if props.Index >= 0 {
+		props.Active, err = u.api.statsStore.RunByStartedAt(ctx, startedAt)
+	}
+	switch {
+	case props.Index < 0 || errors.Is(err, sql.ErrNoRows) || errors.Is(err, fs.ErrNotExist):
+		props.Error = fmt.Sprintf("selected run %d is no longer available", startedAt)
+	case err != nil:
+		props.Error = fmt.Sprintf("failed to read stats: %v", err)
+	default:
+		props.Runs = runs
 	}
 	return props
 }
@@ -114,7 +132,7 @@ func (u *ui) handleConfiguration(w http.ResponseWriter, r *http.Request) {
 }
 
 func (u *ui) configurationPage(ctx context.Context, banner string) components.PageProps {
-	p := u.page(ctx, "Configuration", components.RouteConfiguration)
+	p := u.page(ctx, "Configuration")
 	p.Banner = banner
 
 	cfg, cfgErr := u.api.store.LoadConfig(ctx)
@@ -201,14 +219,12 @@ func (u *ui) handleSaveAll(w http.ResponseWriter, r *http.Request) {
 	u.render(w, r, p, components.FragmentDashboardContent)
 }
 
-func (u *ui) page(ctx context.Context, title string, route components.Route) components.PageProps {
+func (u *ui) page(ctx context.Context, title string) components.PageProps {
 	return components.PageProps{
 		Title: title,
-		Route: route,
 		JS:    u.staticHashName(ctx, "static/js/app.min.js"),
 		CSS:   u.staticHashName(ctx, "static/css/app.min.css"),
-		Icon:  u.staticHashName(ctx, "static/icons/icon.webp"),
-		Logo:  u.staticHashName(ctx, "static/icons/logo.webp"),
+		Logo:  u.staticHashName(ctx, "static/icons/logo.svg"),
 	}
 }
 
@@ -232,10 +248,8 @@ func configEditorProps(value, baseline string, err error) components.EditorProps
 	return components.EditorProps{
 		ID:          "config-editor",
 		Name:        "config",
-		Title:       "Config",
-		Description: "Starlark feed definitions and filters.",
+		Title:       "config.star",
 		Placeholder: `feed(url = "https://example.com/rss.xml")`,
-		Language:    "starlark",
 		Value:       value,
 		Baseline:    baseline,
 		Error:       errMsg,
@@ -251,10 +265,8 @@ func errorTemplateEditorProps(value, baseline string, err error) components.Edit
 	return components.EditorProps{
 		ID:          "error-template-editor",
 		Name:        "error_template",
-		Title:       "Error Template",
-		Description: "Template used for posting error notifications.",
+		Title:       "error.tmpl",
 		Placeholder: "Fetch failed: %v",
-		Language:    "template",
 		Value:       value,
 		Baseline:    baseline,
 		Error:       errMsg,
