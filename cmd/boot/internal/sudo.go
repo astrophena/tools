@@ -12,22 +12,51 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
+	"time"
 )
 
+const sudoKeepaliveInterval = time.Minute
+
 // prepareSudo authenticates before execution so prompts stay out of parallel output.
-func (e *Engine) prepareSudo(ctx context.Context, w io.Writer, runs []taskRun) error {
+// It returns a stop function that halts the credential keepalive loop.
+func (e *Engine) prepareSudo(ctx context.Context, w io.Writer, runs []taskRun) (func(), error) {
 	if e.Runtime == nil || !e.Runtime.NeedsSudo() {
-		return nil
+		return func() {}, nil
 	}
 	groups := sudoGroups(e.Runtime, runs)
 	if len(groups) == 0 {
-		return nil
+		return func() {}, nil
 	}
 	if w == nil {
 		w = io.Discard
 	}
 	prompt := formatSudoPrompt(groups, e.Runtime.Color)
-	return authenticateSudo(ctx, e.Runtime, w, prompt)
+	if err := authenticateSudo(ctx, e.Runtime, w, prompt); err != nil {
+		return func() {}, err
+	}
+	return startSudoKeepalive(ctx), nil
+}
+
+func startSudoKeepalive(parent context.Context) func() {
+	ctx, cancel := context.WithCancel(parent)
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		ticker := time.NewTicker(sudoKeepaliveInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_ = exec.CommandContext(ctx, "sudo", "-n", "-v").Run()
+			}
+		}
+	})
+	return func() {
+		cancel()
+		wg.Wait()
+	}
 }
 
 func authenticateSudo(ctx context.Context, rt *Runtime, w io.Writer, prompt string) error {

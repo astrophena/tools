@@ -50,6 +50,7 @@ func printJSON(w io.Writer, runs []taskRun, s summary, warnings []warning, dryRu
 				Result:   action.result,
 			}
 			if action.err != nil {
+				item.Result = ""
 				item.Error = action.err.Error()
 			}
 			report.Actions = append(report.Actions, item)

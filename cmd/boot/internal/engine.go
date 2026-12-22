@@ -185,12 +185,15 @@ func (e *Engine) Run(ctx context.Context, w io.Writer, selection Selection, opts
 	warnings := &warningCollector{}
 	var progress *runProgress
 	if prepare(ctx, runs, opts, warnings) {
+		stopSudo := func() {}
 		if !opts.DryRun {
 			promptOutput := w
 			if opts.JSON {
 				promptOutput = io.Discard
 			}
-			if err := e.prepareSudo(ctx, promptOutput, runs); err != nil {
+			var err error
+			stopSudo, err = e.prepareSudo(ctx, promptOutput, runs)
+			if err != nil {
 				if canceled := ctx.Err(); canceled != nil {
 					return canceled
 				}
@@ -202,6 +205,7 @@ func (e *Engine) Run(ctx context.Context, w io.Writer, selection Selection, opts
 			progress = startProgress(w, len(runs))
 		}
 		execute(ctx, runs, opts, warnings, progress)
+		stopSudo()
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -244,12 +248,17 @@ func (e *Engine) Run(ctx context.Context, w io.Writer, selection Selection, opts
 }
 
 func prepare(ctx context.Context, runs []taskRun, opts RunOptions, warnings *warningCollector) bool {
+	byID := make(map[string]*taskRun, len(runs))
+	for i := range runs {
+		byID[runs[i].task.id] = &runs[i]
+	}
 	for i := range runs {
 		if ctx.Err() != nil {
 			return false
 		}
 		r := &runs[i]
-		r.prepare(ctx, opts, warnings)
+		depFailed, _ := taskDependency(byID, r.task)
+		r.prepare(ctx, opts, warnings, depFailed != "")
 		if r.status == taskPrepareFailed && opts.FailFast && !r.task.continueOnError {
 			return false
 		}
@@ -257,7 +266,7 @@ func prepare(ctx context.Context, runs []taskRun, opts RunOptions, warnings *war
 	return ctx.Err() == nil
 }
 
-func (r *taskRun) prepare(ctx context.Context, opts RunOptions, warnings *warningCollector) {
+func (r *taskRun) prepare(ctx context.Context, opts RunOptions, warnings *warningCollector, depFailed bool) {
 	t := r.task
 	var actions []Action
 	thread := &starlark.Thread{
@@ -274,22 +283,18 @@ func (r *taskRun) prepare(ctx context.Context, opts RunOptions, warnings *warnin
 	}
 
 	r.status = taskPending
-	if !opts.Interactive || opts.DryRun {
+	if !opts.Interactive || opts.DryRun || depFailed {
 		r.prepared = actions
 		return
 	}
 
-	// Run interactive actions before sudo prompting and parallel execution.
-	pending := actions[:0]
-	for i := range actions {
+	// Run leading interactive actions before sudo prompting and parallel execution.
+	firstNonInteractive := 0
+	for firstNonInteractive < len(actions) && actions[firstNonInteractive].Interactive {
 		if ctx.Err() != nil {
 			return
 		}
-		if !actions[i].Interactive {
-			pending = append(pending, actions[i])
-			continue
-		}
-		result := r.runAction(ctx, &actions[i], false, warnings)
+		result := r.runAction(ctx, &actions[firstNonInteractive], false, warnings)
 		r.actions = append(r.actions, result)
 		switch {
 		case result.err != nil:
@@ -299,9 +304,9 @@ func (r *taskRun) prepare(ctx context.Context, opts RunOptions, warnings *warnin
 			r.status = taskSkipped
 			return
 		}
+		firstNonInteractive++
 	}
-	clear(actions[len(pending):])
-	r.prepared = pending
+	r.prepared = actions[firstNonInteractive:]
 }
 
 func summarize(runs []taskRun) summary {

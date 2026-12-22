@@ -116,7 +116,7 @@ func (a *app) Run(ctx context.Context) (err error) {
 	case "plan", "check":
 		opts.DryRun = true
 	case "apply":
-		lock, err := acquireLock(rootLockPath(engine.Runtime.Root))
+		lock, err := acquireLock(rootLockPath(env, engine.Runtime.Root))
 		if err != nil {
 			return err
 		}
@@ -127,12 +127,25 @@ func (a *app) Run(ctx context.Context) (err error) {
 	return engine.Run(ctx, env.Stdout, selection, opts)
 }
 
-func rootLockPath(root string) string {
+func rootLockPath(env *cli.Env, root string) string {
 	sum := sha256.Sum256([]byte(root))
-	return filepath.Join(os.TempDir(), "boot-"+hex.EncodeToString(sum[:8])+".lock")
+	name := "boot-" + hex.EncodeToString(sum[:8]) + ".lock"
+	if dir := env.Getenv("XDG_RUNTIME_DIR"); dir != "" {
+		return filepath.Join(expandHome(env, dir), "boot", name)
+	}
+	if dir := env.Getenv("XDG_STATE_HOME"); dir != "" {
+		return filepath.Join(expandHome(env, dir), "boot", name)
+	}
+	if home, err := homeDir(env); err == nil && home != "" {
+		return filepath.Join(home, ".local", "state", "boot", name)
+	}
+	return filepath.Join(os.TempDir(), name)
 }
 
 func acquireLock(path string) (*os.File, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
 	lock, err := filelock.Acquire(path)
 	if err == nil {
 		return lock, nil
@@ -158,7 +171,6 @@ func (a *app) loadOptions(ctx context.Context, env *cli.Env) error {
 		return err
 	}
 
-	cfg.workspace = expandHome(env, cfg.workspace)
 	a.flags.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "C":
@@ -175,6 +187,7 @@ func (a *app) loadOptions(ctx context.Context, env *cli.Env) error {
 			cfg.json = a.json
 		}
 	})
+	cfg.workspace = expandHome(env, cfg.workspace)
 	a.options = cfg
 	return nil
 }
@@ -191,11 +204,13 @@ func (a *app) engine(cliEnv *cli.Env) (*boot.Engine, error) {
 	}
 
 	rt := &boot.Runtime{
-		Root:   root,
-		Home:   home,
-		Getenv: cliEnv.Getenv,
-		Stdin:  cliEnv.Stdin,
-		Stdout: cliEnv.Stdout,
+		Root:        root,
+		Home:        home,
+		Getenv:      cliEnv.Getenv,
+		Stdin:       cliEnv.Stdin,
+		Stdout:      cliEnv.Stdout,
+		Interactive: interactive(cliEnv) && !a.json,
+		Color:       cliEnv.Getenv("NO_COLOR") == "",
 	}
 
 	return &boot.Engine{

@@ -359,9 +359,11 @@ func TestPrepareSudo(t *testing.T) {
 
 		engine := &Engine{Runtime: &Runtime{Home: "/home/alice", Interactive: true}}
 		var out bytes.Buffer
-		if err := engine.prepareSudo(t.Context(), &out, runs); err != nil {
+		stop, err := engine.prepareSudo(t.Context(), &out, runs)
+		if err != nil {
 			t.Fatal(err)
 		}
+		stop()
 		if _, err := os.Stat(marker); err != nil {
 			t.Fatalf("sudo was not called: %v", err)
 		}
@@ -384,9 +386,11 @@ esac
 			Stdin:       strings.NewReader("password\n"),
 		}}
 		var out bytes.Buffer
-		if err := engine.prepareSudo(t.Context(), &out, runs); err != nil {
+		stop, err := engine.prepareSudo(t.Context(), &out, runs)
+		if err != nil {
 			t.Fatal(err)
 		}
+		stop()
 		want := strings.Join([]string{
 			"=== [!] Sudo required ===",
 			"  * Root task (root_task)",
