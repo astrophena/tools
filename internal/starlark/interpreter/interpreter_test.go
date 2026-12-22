@@ -98,6 +98,11 @@ func TestResolveModule(t *testing.T) {
 			ref:    "//..",
 			err:    "outside the package root",
 		},
+		"extra_leading_slash": {
+			thread: thread,
+			ref:    "///mod.star",
+			err:    "outside the package root",
+		},
 		"missing_local": {
 			thread: new(starlark.Thread),
 			ref:    "//some/mod",

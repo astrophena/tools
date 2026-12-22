@@ -83,20 +83,26 @@ func TestTo(t *testing.T) {
 			struct {
 				StarlarkTag customString `starlark:"a" json:"aa"`
 				JSONTag     customBool   `json:"b,omitempty"`
+				OmitEmpty   string       `json:",omitempty"`
+				Skipped     string       `json:"-"`
 				Plain       int
 			}{
 				StarlarkTag: "foo",
 				JSONTag:     true,
+				OmitEmpty:   "keep",
+				Skipped:     "secret",
 				Plain:       1,
 			},
 			makeDict(t,
 				"a", starlark.String("foo"),
 				"b", starlark.True,
+				"OmitEmpty", starlark.String("keep"),
 				"Plain", starlark.MakeInt(1),
 			),
 		},
-		"pointer":     {new(42), starlark.MakeInt(42)},
-		"nil_pointer": {(*int)(nil), starlark.None},
+		"starlark_value": {starlark.MakeInt(7), starlark.MakeInt(7)},
+		"pointer":        {new(42), starlark.MakeInt(42)},
+		"nil_pointer":    {(*int)(nil), starlark.None},
 	}
 
 	for name, tc := range cases {
@@ -122,5 +128,12 @@ func TestTo(t *testing.T) {
 				t.Errorf("To(%v) = %v (%T), want %v (%T)", tc.in, got, got, tc.want, tc.want)
 			}
 		})
+	}
+
+	type node struct{ Next *node }
+	n := &node{}
+	n.Next = n
+	if _, err := To(n); err == nil {
+		t.Fatal("To(cyclic) succeeded, want error")
 	}
 }

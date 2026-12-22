@@ -59,17 +59,26 @@ func TestSerialization(t *testing.T) {
 	if err := dict.SetKey(starlark.String("c"), starlark.MakeInt(3)); err != nil {
 		t.Fatal(err)
 	}
+	reservedDict := starlark.NewDict(2)
+	if err := reservedDict.SetKey(starlark.String(typeKey), starlark.String("tuple")); err != nil {
+		t.Fatal(err)
+	}
+	if err := reservedDict.SetKey(starlark.String("values"), starlark.String("literal")); err != nil {
+		t.Fatal(err)
+	}
 
 	cases := map[string]struct {
 		value    starlark.Value
 		wantJSON string
 	}{
-		"none":   {value: starlark.None},
-		"bool":   {value: starlark.True},
-		"int":    {value: starlark.MakeInt(123)},
-		"float":  {value: starlark.Float(123.456)},
-		"string": {value: starlark.String("hello")},
-		"list":   {value: starlark.NewList([]starlark.Value{starlark.String("a"), starlark.MakeInt(1)})},
+		"none":          {value: starlark.None},
+		"bool":          {value: starlark.True},
+		"int":           {value: starlark.MakeInt(123)},
+		"max_int64":     {value: starlark.MakeInt64(1<<63 - 1)},
+		"float":         {value: starlark.Float(123.456)},
+		"string":        {value: starlark.String("hello")},
+		"list":          {value: starlark.NewList([]starlark.Value{starlark.String("a"), starlark.MakeInt(1)})},
+		"reserved_dict": {value: reservedDict},
 		"tuple": {
 			value:    starlark.Tuple{starlark.String("b"), starlark.MakeInt(2)},
 			wantJSON: `{"__starlark_type__":"tuple","values":["b",2]}`,
@@ -105,5 +114,13 @@ func TestSerialization(t *testing.T) {
 				t.Errorf("got %s, want %s", got.String(), tc.value.String())
 			}
 		})
+	}
+
+	cyclic := starlark.NewList(nil)
+	if err := cyclic.Append(cyclic); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := starlarkToJSON(cyclic); err == nil {
+		t.Fatal("encoding cyclic list succeeded, want error")
 	}
 }
