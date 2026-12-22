@@ -173,17 +173,25 @@ func updateRepository(ctx context.Context, dst, revision string, dryRun bool) (b
 	if !hasUpstream(ctx, dst) {
 		return boot.ResultSkip, nil
 	}
-	if dryRun {
-		behind, err := behindUpstream(ctx, dst)
-		if err != nil {
+	if !dryRun {
+		// With no explicit remote, Git fetches from the current branch's configured remote.
+		if err := runGit(ctx, dst, "fetch", "--prune"); err != nil {
 			return "", err
 		}
-		if !behind {
-			return boot.ResultSkip, nil
-		}
-		return boot.ResultChange, nil
 	}
-	return fastForward(ctx, dst)
+	behind, err := behindUpstream(ctx, dst)
+	if err != nil {
+		return "", err
+	}
+	if !behind {
+		return boot.ResultSkip, nil
+	}
+	if !dryRun {
+		if err := runGit(ctx, dst, "pull", "--ff-only"); err != nil {
+			return "", err
+		}
+	}
+	return boot.ResultChange, nil
 }
 
 func runGit(ctx context.Context, dst string, args ...string) error {
@@ -201,27 +209,6 @@ func behindUpstream(ctx context.Context, dst string) (bool, error) {
 		return false, err
 	}
 	return strings.TrimSpace(string(out)) != "0", nil
-}
-
-func fastForward(ctx context.Context, dst string) (boot.Result, error) {
-	// With no explicit remote, Git fetches from the current branch's configured remote.
-	if err := runGit(ctx, dst, "fetch", "--prune"); err != nil {
-		return "", err
-	}
-
-	behind, err := behindUpstream(ctx, dst)
-	if err != nil {
-		return "", err
-	}
-	if !behind {
-		return boot.ResultSkip, nil
-	}
-
-	if err := runGit(ctx, dst, "pull", "--ff-only"); err != nil {
-		return "", err
-	}
-
-	return boot.ResultChange, nil
 }
 
 func gitRevision(ctx context.Context, dst, rev string) (string, error) {

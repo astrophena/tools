@@ -37,14 +37,12 @@ const (
 	taskFailed
 )
 
-func execute(ctx context.Context, runs []taskRun, opts RunOptions, warnings *warningCollector, progress *runProgress) {
+func execute(ctx context.Context, runs []taskRun, byID map[string]*taskRun, opts RunOptions, warnings *warningCollector, progress *runProgress) {
 	limit := max(opts.Concurrency, 1)
 	limits := executionLimits{actions: make(actionLimiter, limit), prompts: make(actionLimiter, 1)}
 	results := make(chan *taskRun)
-	byID := make(map[string]*taskRun, len(runs))
 	for i := range runs {
 		r := &runs[i]
-		byID[r.task.id] = r
 		if r.status != taskPending {
 			progress.taskDone()
 		}

@@ -250,18 +250,10 @@ func (b *Bot) errorChatID(update map[string]any) int64 {
 	if b.opts.Owner != 0 {
 		return b.opts.Owner
 	}
-	msg, ok := update["message"].(map[string]any)
-	if !ok {
-		return 0
-	}
-	chat, ok := msg["chat"].(map[string]any)
-	if !ok {
-		return 0
-	}
-	if fid, ok := chat["id"].(float64); ok {
-		return int64(fid)
-	}
-	return 0
+	msg, _ := update["message"].(map[string]any)
+	chat, _ := msg["chat"].(map[string]any)
+	id, _ := chat["id"].(float64)
+	return int64(id)
 }
 
 type linkPreviewOptions struct {
@@ -322,11 +314,8 @@ func (b *Bot) reportError(ctx context.Context, tmpl string, chatID int64, w http
 }
 
 func formatErrorMarkdown(tmpl, errMsg string) string {
-	// Keep the formatted message within Telegram's 4096-character limit and
-	// avoid breaking out of a triple-backtick code fence.
-	if strings.Contains(errMsg, "```") {
-		errMsg = strings.ReplaceAll(errMsg, "```", "``\u200b`")
-	}
+	// Escape code fences in the error and reserve space for the template.
+	errMsg = strings.ReplaceAll(errMsg, "```", "``\u200b`")
 	const maxErrRunes = maxTelegramTextRunes - 256
 	if runes := []rune(errMsg); len(runes) > maxErrRunes {
 		errMsg = string(runes[:maxErrRunes]) + "\n..."

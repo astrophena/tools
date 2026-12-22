@@ -45,35 +45,34 @@ func to(val any, seen map[visitKey]bool, depth int) (starlark.Value, error) {
 		return nil, errors.New("value exceeds maximum nesting depth")
 	}
 
-	switch v := val.(type) {
-	case nil:
+	rv := reflect.ValueOf(val)
+	if !rv.IsValid() || (rv.Kind() == reflect.Pointer && rv.IsNil()) {
 		return starlark.None, nil
-	case starlark.Value:
-		rv := reflect.ValueOf(v)
-		if rv.Kind() == reflect.Pointer && rv.IsNil() {
-			return starlark.None, nil
-		}
+	}
+	if v, ok := val.(starlark.Value); ok {
 		return v, nil
-	case time.Time:
-		return starlarktime.Time(v), nil
 	}
 
-	rv := reflect.ValueOf(val)
-	if rv.Type().ConvertibleTo(timeType) && rv.Kind() == reflect.Struct {
-		return starlarktime.Time(rv.Convert(timeType).Interface().(time.Time)), nil
+	// Track only the active conversion path, not all previously seen values.
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice:
+		key := visitKey{ptr: rv.Pointer(), typ: rv.Type()}
+		if rv.Kind() == reflect.Slice {
+			key.length = rv.Len()
+		}
+		if seen[key] {
+			kind := rv.Kind().String()
+			if rv.Kind() == reflect.Pointer {
+				kind = "value"
+			}
+			return nil, fmt.Errorf("cannot convert cyclic %s of type %T", kind, val)
+		}
+		seen[key] = true
+		defer delete(seen, key)
 	}
 
 	switch rv.Kind() {
 	case reflect.Pointer:
-		if rv.IsNil() {
-			return starlark.None, nil
-		}
-		key := visitKey{ptr: rv.Pointer(), typ: rv.Type()}
-		if seen[key] {
-			return nil, fmt.Errorf("cannot convert cyclic value of type %T", val)
-		}
-		seen[key] = true
-		defer delete(seen, key)
 		return to(rv.Elem().Interface(), seen, depth+1)
 	case reflect.Bool:
 		return starlark.Bool(rv.Bool()), nil
@@ -90,14 +89,6 @@ func to(val any, seen map[visitKey]bool, depth int) (starlark.Value, error) {
 		}
 		return starlark.Float(fl), nil
 	case reflect.Slice:
-		if rv.Len() > 0 {
-			key := visitKey{ptr: rv.Pointer(), typ: rv.Type(), length: rv.Len()}
-			if seen[key] {
-				return nil, fmt.Errorf("cannot convert cyclic slice of type %T", val)
-			}
-			seen[key] = true
-			defer delete(seen, key)
-		}
 		list := make([]starlark.Value, rv.Len())
 		for i := range rv.Len() {
 			conv, err := to(rv.Index(i).Interface(), seen, depth+1)
@@ -108,16 +99,11 @@ func to(val any, seen map[visitKey]bool, depth int) (starlark.Value, error) {
 		}
 		return starlark.NewList(list), nil
 	case reflect.Map:
-		if !rv.IsNil() {
-			key := visitKey{ptr: rv.Pointer(), typ: rv.Type()}
-			if seen[key] {
-				return nil, fmt.Errorf("cannot convert cyclic map of type %T", val)
-			}
-			seen[key] = true
-			defer delete(seen, key)
-		}
 		return mapToDict(rv, seen, depth)
 	case reflect.Struct:
+		if rv.Type().ConvertibleTo(timeType) {
+			return starlarktime.Time(rv.Convert(timeType).Interface().(time.Time)), nil
+		}
 		return structToDict(rv, seen, depth)
 	default:
 		return nil, fmt.Errorf("unsupported Go type: %T", val)

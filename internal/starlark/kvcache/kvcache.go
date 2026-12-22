@@ -76,17 +76,27 @@ const (
 )
 
 func starlarkToJSON(v starlark.Value) ([]byte, error) {
-	value, err := toJSONValue(v, make(map[any]bool), 0)
+	value, err := toJSONValue(v, make(map[starlark.Value]bool), 0)
 	if err != nil {
 		return nil, err
 	}
 	return json.Marshal(value)
 }
 
-func toJSONValue(v starlark.Value, active map[any]bool, depth int) (any, error) {
+func toJSONValue(v starlark.Value, active map[starlark.Value]bool, depth int) (any, error) {
 	if depth > maxDepth {
 		return nil, errors.New("value exceeds maximum nesting depth")
 	}
+	// Track pointer-backed containers by identity. Tuples are not comparable.
+	switch v.(type) {
+	case *starlark.List, *starlark.Dict, *starlarkstruct.Struct:
+		if active[v] {
+			return nil, fmt.Errorf("cannot encode cyclic %s", v.Type())
+		}
+		active[v] = true
+		defer delete(active, v)
+	}
+
 	switch v := v.(type) {
 	case starlark.NoneType:
 		return nil, nil
@@ -103,11 +113,6 @@ func toJSONValue(v starlark.Value, active map[any]bool, depth int) (any, error) 
 	case starlark.String:
 		return v.GoString(), nil
 	case *starlark.List:
-		if active[v] {
-			return nil, errors.New("cannot encode cyclic list")
-		}
-		active[v] = true
-		defer delete(active, v)
 		list := make([]any, v.Len())
 		for i := range list {
 			value, err := toJSONValue(v.Index(i), active, depth+1)
@@ -128,11 +133,6 @@ func toJSONValue(v starlark.Value, active map[any]bool, depth int) (any, error) 
 		}
 		return map[string]any{typeKey: "tuple", "values": list}, nil
 	case *starlark.Dict:
-		if active[v] {
-			return nil, errors.New("cannot encode cyclic dict")
-		}
-		active[v] = true
-		defer delete(active, v)
 		dict := make(map[string]any, v.Len())
 		for _, item := range v.Items() {
 			key, ok := starlark.AsString(item[0])
@@ -150,11 +150,6 @@ func toJSONValue(v starlark.Value, active map[any]bool, depth int) (any, error) 
 		}
 		return dict, nil
 	case *starlarkstruct.Struct:
-		if active[v] {
-			return nil, errors.New("cannot encode cyclic struct")
-		}
-		active[v] = true
-		defer delete(active, v)
 		names := v.AttrNames()
 		fields := make(map[string]any, len(names))
 		for _, name := range names {

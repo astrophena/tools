@@ -1,0 +1,14 @@
+update: unauthorized_blocked_without_forward
+-- bot.star --
+load("@starlet//tg.star", "tg")
+load("@starlet//tgbot.star", "tgbot")
+
+bot = tgbot.new(allowed_chats=[123456789])
+
+def secret(message, args):
+    tg.reply(message, "secret")
+
+bot.command("/secret", "Restricted.", secret)
+
+def handle(update):
+    bot.handle(update, fallback=lambda m: tg.reply(m, "fallback"))

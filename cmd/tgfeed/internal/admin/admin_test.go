@@ -34,7 +34,7 @@ const testDefaultErrorTemplate = "Default error template."
 func TestAdmin(t *testing.T) {
 	t.Parallel()
 
-	setup := func(t *testing.T, fsys fs.FS) (*httptest.Server, *tgfeedhttp.Client, Config, string) {
+	setup := func(t *testing.T, fsys fs.FS) (*httptest.Server, *tgfeedhttp.Client, *stats.Store, string) {
 		t.Helper()
 		stateDir := t.TempDir()
 
@@ -68,11 +68,11 @@ func TestAdmin(t *testing.T) {
 				StateDir:             stateDir,
 				DefaultErrorTemplate: testDefaultErrorTemplate,
 			}),
-			ValidateConfig: func(context.Context, string) error {
-				return errors.New("broken config")
-			},
-			IsRunLocked: func() bool {
-				return filelock.IsLocked(filepath.Join(stateDir, ".run.lock"))
+			ValidateConfig: func(_ context.Context, content string) error {
+				if content == "invalid" {
+					return errors.New("broken config")
+				}
+				return nil
 			},
 			LockRun: func() (func() error, error) {
 				lock, err := filelock.Acquire(filepath.Join(stateDir, ".run.lock"))
@@ -91,7 +91,7 @@ func TestAdmin(t *testing.T) {
 		t.Cleanup(srv.Close)
 
 		client := tgfeedhttp.NewClient(srv.URL, tgfeedhttp.WithHTTPClient(srv.Client()))
-		return srv, client, cfg, stateDir
+		return srv, client, statsStore, stateDir
 	}
 
 	readFile := func(t *testing.T, path string) string {
@@ -110,7 +110,7 @@ func TestAdmin(t *testing.T) {
 	}
 
 	t.Run("config_roundtrip", func(t *testing.T) {
-		_, client, cfg, dir := setup(t, initialFS)
+		_, client, _, dir := setup(t, initialFS)
 		got, err := client.GetConfig(t.Context())
 		if err != nil {
 			t.Fatal(err)
@@ -123,18 +123,8 @@ func TestAdmin(t *testing.T) {
 			t.Fatalf("expected InvalidInput, got %v", err)
 		}
 
-		// Valid update persists config.star.
-		cfg.ValidateConfig = func(context.Context, string) error { return nil }
-		h, err := Handler(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		srv2 := httptest.NewServer(h)
-		t.Cleanup(srv2.Close)
-		c2 := tgfeedhttp.NewClient(srv2.URL, tgfeedhttp.WithHTTPClient(srv2.Client()))
-
 		want := `feed(url="https://new.example.com")`
-		if err := c2.SetConfig(t.Context(), tgfeedhttp.SetConfigRequest{Content: want}); err != nil {
+		if err := client.SetConfig(t.Context(), tgfeedhttp.SetConfigRequest{Content: want}); err != nil {
 			t.Fatal(err)
 		}
 		testutil.AssertEqual(t, readFile(t, filepath.Join(dir, "config.star")), want)
@@ -217,9 +207,9 @@ func TestAdmin(t *testing.T) {
 	})
 
 	t.Run("large_limit_is_capped", func(t *testing.T) {
-		_, client, cfg, _ := setup(t, nil)
+		_, client, statsStore, _ := setup(t, nil)
 		for i := 1; i <= maxRunsLimit+1; i++ {
-			if err := cfg.StatsStore.SaveRun(t.Context(), &stats.Run{StartTime: time.Unix(int64(i), 0)}); err != nil {
+			if err := statsStore.SaveRun(t.Context(), &stats.Run{StartTime: time.Unix(int64(i), 0)}); err != nil {
 				t.Fatal(err)
 			}
 		}

@@ -1,0 +1,17 @@
+{
+  "message": {
+    "message_id": 1,
+    "chat": {
+      "id": 999999,
+      "type": "private"
+    },
+    "text": "/secret",
+    "entities": [
+      {
+        "type": "bot_command",
+        "offset": 0,
+        "length": 7
+      }
+    ]
+  }
+}

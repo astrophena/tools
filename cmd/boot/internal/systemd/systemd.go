@@ -105,19 +105,17 @@ func (m *module) unit(thread *starlark.Thread, b *starlark.Builtin, user bool, a
 					return "", err
 				}
 			}
+			var err error
 			switch {
 			case needsEnable && needsStart:
-				if err := runSystemctl(ctx, m.rt, user, "enable", "--now", "--", name); err != nil {
-					return "", err
-				}
+				err = runSystemctl(ctx, m.rt, user, "enable", "--now", "--", name)
 			case needsEnable:
-				if err := runSystemctl(ctx, m.rt, user, "enable", "--", name); err != nil {
-					return "", err
-				}
+				err = runSystemctl(ctx, m.rt, user, "enable", "--", name)
 			case needsStart:
-				if err := runSystemctl(ctx, m.rt, user, "start", "--", name); err != nil {
-					return "", err
-				}
+				err = runSystemctl(ctx, m.rt, user, "start", "--", name)
+			}
+			if err != nil {
+				return "", err
 			}
 			return boot.ResultChange, nil
 		},

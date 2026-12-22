@@ -191,7 +191,6 @@ def _new(
             if unauthorized_forward_ack != "":
                 tg.reply(message, unauthorized_forward_ack)
             print("forwarded message from %s" % chat_id)
-            return True
 
         return True
 

@@ -427,6 +427,39 @@ func TestDeliverUpdatesAcknowledgmentAndDrain(t *testing.T) {
 	}
 }
 
+func TestDeliveryDrainDeadline(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			u := &update{
+				feed:            &feed{url: atomFeedURL},
+				acknowledgeOnly: true,
+				acknowledge: func(ctx context.Context, _ []string) error {
+					<-ctx.Done()
+					return ctx.Err()
+				},
+			}
+			done <- new(fetcher).deliverUpdates(ctx, []*update{u})
+		}()
+		synctest.Wait()
+
+		// A slow delivery has no drain deadline until the parent is canceled.
+		time.Sleep(2 * deliveryDrainTimeout)
+		canceledAt := time.Now()
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("delivery error = %v, want cancellation", err)
+		}
+		if elapsed := time.Since(canceledAt); elapsed != deliveryDrainTimeout {
+			t.Fatalf("drained for %v, want %v", elapsed, deliveryDrainTimeout)
+		}
+	})
+}
+
 func TestRunReturnsDeliveryFailureWithoutCommittingSeenItems(t *testing.T) {
 	t.Parallel()
 

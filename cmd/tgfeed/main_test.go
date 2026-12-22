@@ -8,7 +8,6 @@ import (
 	"bytes"
 	_ "embed"
 	"encoding/json"
-	"errors"
 	"flag"
 	"io"
 	"io/fs"
@@ -51,13 +50,7 @@ var (
 func TestFetcherMain(t *testing.T) {
 	t.Parallel()
 
-	clitest.Run(t, func(t *testing.T) *fetcher {
-		return newTestFetcher(t, newDefaultTestEnv(t, map[string]http.HandlerFunc{
-			atomFeedRoute: func(w http.ResponseWriter, r *http.Request) {
-				w.Write(atomFeed)
-			},
-		}))
-	}, map[string]clitest.Case[*fetcher]{
+	cases := map[string]clitest.Case[*fetcher]{
 		"returns_an_error_without_flags": {
 			Args:    []string{},
 			WantErr: cli.ErrInvalidArgs,
@@ -93,7 +86,30 @@ func TestFetcherMain(t *testing.T) {
 			Args:    []string{"reenable", "https://example.com/non-existent.xml"},
 			WantErr: errNoFeed,
 		},
-	})
+		"edit_with_blank_editor": {
+			Args:    []string{"edit"},
+			Env:     map[string]string{"EDITOR": " \t "},
+			WantErr: errNoEditor,
+		},
+	}
+	if runtime.GOOS != "windows" {
+		editor := filepath.Join(t.TempDir(), "editor with spaces")
+		if err := os.WriteFile(editor, []byte(`#!/bin/sh
+test -f "$1"
+`), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cases["edit_with_spaces_in_editor_path"] = clitest.Case[*fetcher]{
+			Args: []string{"edit"}, Env: map[string]string{"EDITOR": editor},
+		}
+	}
+	clitest.Run(t, func(t *testing.T) *fetcher {
+		return newTestFetcher(t, newDefaultTestEnv(t, map[string]http.HandlerFunc{
+			atomFeedRoute: func(w http.ResponseWriter, r *http.Request) {
+				w.Write(atomFeed)
+			},
+		}))
+	}, cases)
 }
 
 func TestRemoteClientDoesNotCreateStateDir(t *testing.T) {
@@ -313,32 +329,6 @@ func toJSON(t *testing.T, val any) []byte {
 		t.Fatal(err)
 	}
 	return b
-}
-
-func TestEditEditor(t *testing.T) {
-	env := newDefaultTestEnv(t, nil)
-	editor := "  \t "
-	cliEnv := &cli.Env{Args: []string{"edit"}, Getenv: func(key string) string {
-		if key == "EDITOR" {
-			return editor
-		}
-		return ""
-	}, Stdin: strings.NewReader(""), Stdout: io.Discard, Stderr: io.Discard}
-	run := func() error { return cli.Run(cli.WithEnv(t.Context(), cliEnv), newTestFetcher(t, env)) }
-	if err := run(); !errors.Is(err, errNoEditor) {
-		t.Fatalf("blank EDITOR: got %v, want %v", err, errNoEditor)
-	}
-	if runtime.GOOS == "windows" {
-		t.Skip("fake editor is a shell script")
-	}
-	dir := t.TempDir()
-	editor = filepath.Join(dir, "editor with spaces")
-	if err := os.WriteFile(editor, []byte("#!/bin/sh\ntest -f \"$1\"\n"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := run(); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestFeedAndAPIProxyPolicy(t *testing.T) {

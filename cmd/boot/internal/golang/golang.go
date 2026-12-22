@@ -162,7 +162,7 @@ func (m *module) addInstallAction(thread *starlark.Thread, spec installSpec) {
 					return boot.ResultSkip, nil
 				}
 			}
-			upToDate, err := m.installUpToDate(ctx, spec.pkg, dir)
+			upToDate, err := installUpToDate(ctx, spec.pkg, dir)
 			if err != nil {
 				return "", err
 			}
@@ -180,7 +180,7 @@ func (m *module) addInstallAction(thread *starlark.Thread, spec installSpec) {
 	})
 }
 
-func (m *module) installUpToDate(ctx context.Context, pkg, dir string) (bool, error) {
+func installUpToDate(ctx context.Context, pkg, dir string) (bool, error) {
 	bin, err := binaryPath(ctx, pkg)
 	if err != nil {
 		return false, err
@@ -192,7 +192,7 @@ func (m *module) installUpToDate(ctx context.Context, pkg, dir string) (bool, er
 	if dir != "" {
 		return localUpToDate(ctx, dir, info), nil
 	}
-	return proxyUpToDate(ctx, dir, pkg, info)
+	return proxyUpToDate(ctx, "", pkg, info)
 }
 
 func binaryPath(ctx context.Context, pkg string) (string, error) {

@@ -216,13 +216,14 @@ func extractItems(feed *gofeed.Feed) []item {
 
 func sanitizeTerminalText(s string) string {
 	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
-			if r == '\t' || r == '\n' || r == '\r' {
-				return ' '
-			}
+		switch {
+		case r == '\t' || r == '\n' || r == '\r':
+			return ' '
+		case unicode.IsControl(r) || r == '\u2028' || r == '\u2029':
 			return -1
+		default:
+			return r
 		}
-		return r
 	}, s)
 }
 

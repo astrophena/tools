@@ -178,13 +178,15 @@ func (e *Engine) Run(ctx context.Context, w io.Writer, selection Selection, opts
 		return err
 	}
 	runs := make([]taskRun, len(tasks))
+	byID := make(map[string]*taskRun, len(tasks))
 	for i, t := range tasks {
 		runs[i].task = t
+		byID[t.id] = &runs[i]
 	}
 
 	warnings := &warningCollector{}
 	var progress *runProgress
-	if prepare(ctx, runs, opts, warnings) {
+	if prepare(ctx, runs, byID, opts, warnings) {
 		stopSudo := func() {}
 		if !opts.DryRun {
 			promptOutput := w
@@ -204,7 +206,7 @@ func (e *Engine) Run(ctx context.Context, w io.Writer, selection Selection, opts
 		if opts.Interactive && !opts.DryRun && !opts.Verbose && !opts.JSON && !hasDeferredPrompt(runs) {
 			progress = startProgress(w, len(runs))
 		}
-		execute(ctx, runs, opts, warnings, progress)
+		execute(ctx, runs, byID, opts, warnings, progress)
 		stopSudo()
 	}
 
@@ -247,11 +249,7 @@ func (e *Engine) Run(ctx context.Context, w io.Writer, selection Selection, opts
 	return nil
 }
 
-func prepare(ctx context.Context, runs []taskRun, opts RunOptions, warnings *warningCollector) bool {
-	byID := make(map[string]*taskRun, len(runs))
-	for i := range runs {
-		byID[runs[i].task.id] = &runs[i]
-	}
+func prepare(ctx context.Context, runs []taskRun, byID map[string]*taskRun, opts RunOptions, warnings *warningCollector) bool {
 	for i := range runs {
 		if ctx.Err() != nil {
 			return false
@@ -289,12 +287,11 @@ func (r *taskRun) prepare(ctx context.Context, opts RunOptions, warnings *warnin
 	}
 
 	// Run leading interactive actions before sudo prompting and parallel execution.
-	firstNonInteractive := 0
-	for firstNonInteractive < len(actions) && actions[firstNonInteractive].Interactive {
+	for len(actions) > 0 && actions[0].Interactive {
 		if ctx.Err() != nil {
 			return
 		}
-		result := r.runAction(ctx, &actions[firstNonInteractive], false, warnings)
+		result := r.runAction(ctx, &actions[0], false, warnings)
 		r.actions = append(r.actions, result)
 		switch {
 		case result.err != nil:
@@ -304,9 +301,9 @@ func (r *taskRun) prepare(ctx context.Context, opts RunOptions, warnings *warnin
 			r.status = taskSkipped
 			return
 		}
-		firstNonInteractive++
+		actions = actions[1:]
 	}
-	r.prepared = actions[firstNonInteractive:]
+	r.prepared = actions
 }
 
 // Keep the progress bar from redrawing over a deferred input prompt.

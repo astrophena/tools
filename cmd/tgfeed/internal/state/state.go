@@ -42,7 +42,8 @@ type Options struct {
 	// RemoteURL enables remote Plug HTTP API mode.
 	// A leading "/" selects a Unix socket path.
 	RemoteURL string
-	// HTTPClient is used for remote HTTP requests (ignored for Unix sockets).
+	// HTTPClient is used for remote HTTP requests.
+	// Unix socket requests use its timeout, but not its transport.
 	HTTPClient *http.Client
 	// DefaultErrorTemplate is returned when error.tmpl does not exist.
 	DefaultErrorTemplate string

@@ -97,8 +97,6 @@ type fetcher struct {
 	stats  syncx.Protected[*stats.Run]
 	sender messageSender
 	store  *state.Store
-
-	runLock *os.File
 }
 
 func (f *fetcher) Flags(fs *flag.FlagSet) {
@@ -207,10 +205,14 @@ func (f *fetcher) run(ctx context.Context) error {
 	}
 	defer f.running.Store(false)
 
-	if err := f.acquireRunLock(); err != nil {
-		return err
+	release, err := f.tryLockRun()
+	if err != nil {
+		if errors.Is(err, filelock.ErrLocked) {
+			err = errAlreadyRunning
+		}
+		return fmt.Errorf("%w: lock file exists at %s", err, f.runLockPath())
 	}
-	defer f.releaseRunLock()
+	defer release()
 
 	f.stats = syncx.Protect(&stats.Run{
 		StartTime: time.Now(),
@@ -330,16 +332,13 @@ func (f *fetcher) deliverUpdates(ctx context.Context, updates []*update) error {
 	deliveryCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
 
-	var drainTimer atomic.Pointer[time.Timer]
+	// Give queued updates time to finish after the parent is canceled.
 	stop := context.AfterFunc(ctx, func() {
-		drainTimer.Store(time.AfterFunc(deliveryDrainTimeout, cancel))
-	})
-	defer func() {
-		stop()
-		if t := drainTimer.Load(); t != nil {
-			t.Stop()
+		if sleepContext(deliveryCtx, deliveryDrainTimeout) {
+			cancel()
 		}
-	}()
+	})
+	defer stop()
 
 	errs := make([]error, len(updates))
 	wg := syncx.NewLimitedWaitGroup(sendConcurrencyLimit)
@@ -355,11 +354,8 @@ func (f *fetcher) deliverUpdates(ctx context.Context, updates []*update) error {
 func (f *fetcher) runFeedFetch(ctx context.Context, fd *feed, enqueue func(*update)) {
 	var retries int
 	for {
-		shouldRetry, rateLimited, retryIn, cause := f.fetch(ctx, fd, enqueue)
-		if !shouldRetry {
-			break
-		}
-		if !f.retryFeedFetch(ctx, fd, retries, retryIn, rateLimited, cause) {
+		retry := f.fetch(ctx, fd, enqueue)
+		if retry == nil || !f.retryFeedFetch(ctx, fd, retries, retry) {
 			break
 		}
 		retries++
@@ -372,43 +368,43 @@ func (f *fetcher) runFeedFetch(ctx context.Context, fd *feed, enqueue func(*upda
 	}
 }
 
-func (f *fetcher) retryFeedFetch(ctx context.Context, fd *feed, retries int, retryIn time.Duration, rateLimited bool, cause error) bool {
+func (f *fetcher) retryFeedFetch(ctx context.Context, fd *feed, retries int, retry *feedRetry) bool {
 	if ctx.Err() != nil {
 		return false
 	}
 	if retries >= retryLimit {
 		err := fmt.Errorf("retry limit exceeded after %d retries", retries)
-		if cause != nil {
-			err = fmt.Errorf("retry limit exceeded after %d retries: %w", retries, cause)
+		if retry.cause != nil {
+			err = fmt.Errorf("retry limit exceeded after %d retries: %w", retries, retry.cause)
 		}
 		f.handleFetchFailure(ctx, fd.url, err)
 		return false
 	}
-	if retryIn > maxRetryTime {
+	if retry.after > maxRetryTime {
 		f.slog.Warn("feed retry time is too long, not retrying at all",
 			"feed", fd.url,
-			"retry_in", retryIn.String(),
+			"retry_in", retry.after.String(),
 			"max_retry_time", maxRetryTime.String(),
 		)
-		f.handleFetchFailure(ctx, fd.url, fmt.Errorf("retry wait %s exceeds max retry time %s", retryIn, maxRetryTime))
+		f.handleFetchFailure(ctx, fd.url, fmt.Errorf("retry wait %s exceeds max retry time %s", retry.after, maxRetryTime))
 		return false
 	}
 
 	f.stats.WriteAccess(func(s *stats.Run) {
 		s.FetchRetriesTotal++
-		s.BackoffSleepTotal += retryIn
+		s.BackoffSleepTotal += retry.after
 		s.FeedStats(fd.url).Retries++
-		if rateLimited {
+		if retry.rateLimited {
 			s.SpecialRateLimitRetries++
 		}
 	})
 	f.slog.Warn("retrying feed",
 		"feed", fd.url,
-		"retry_in", retryIn.String(),
+		"retry_in", retry.after.String(),
 		"retries", retries+1,
 		"retry_limit", retryLimit,
 	)
-	return sleepContext(ctx, retryIn)
+	return sleepContext(ctx, retry.after)
 }
 
 func sleepContext(ctx context.Context, d time.Duration) bool {
@@ -512,9 +508,10 @@ func (f *fetcher) edit(ctx context.Context) error {
 		return err
 	}
 
+	editorArgs = append(editorArgs, tmpfile.Name())
 	stdin := bufio.NewReader(env.Stdin)
 	for {
-		cmd := exec.Command(editorPath, append(slices.Clone(editorArgs), tmpfile.Name())...)
+		cmd := exec.Command(editorPath, editorArgs...)
 		cmd.Stdin = env.Stdin
 		cmd.Stdout = env.Stdout
 		cmd.Stderr = env.Stderr
@@ -551,11 +548,8 @@ func (f *fetcher) edit(ctx context.Context) error {
 	}
 
 	if f.remoteURL == "" {
-		release, err := f.tryLockRun()
+		release, err := f.lockForEdit()
 		if err != nil {
-			if errors.Is(err, filelock.ErrLocked) {
-				return fmt.Errorf("%w: lock file exists at %s", errAlreadyRunning, f.runLockPath())
-			}
 			return err
 		}
 		defer release()
@@ -572,11 +566,8 @@ func (f *fetcher) reenable(ctx context.Context, url string) error {
 		return err
 	}
 
-	release, err := f.tryLockRun()
+	release, err := f.lockForEdit()
 	if err != nil {
-		if errors.Is(err, filelock.ErrLocked) {
-			return fmt.Errorf("%w: lock file exists at %s", errAlreadyRunning, f.runLockPath())
-		}
 		return err
 	}
 	defer release()

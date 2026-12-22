@@ -130,11 +130,10 @@ def _split_long_line(line, limit):
     for cp in line.codepoints():
         if cur_len + len(cp) > limit and len(cur) > 0:
             parts.append("".join(cur))
-            cur = [cp]
-            cur_len = len(cp)
-        else:
-            cur.append(cp)
-            cur_len += len(cp)
+            cur = []
+            cur_len = 0
+        cur.append(cp)
+        cur_len += len(cp)
     if len(cur) > 0:
         parts.append("".join(cur))
     return parts
@@ -148,23 +147,18 @@ def _split_message(message):
 
     chunks = []
     current_chunk = ""
-    lines = message.split("\n")
-
-    for line in lines:
-        if len(line) > limit:
-            trimmed = current_chunk.strip()
-            if trimmed != "":
-                chunks.append(trimmed)
-            current_chunk = ""
-            chunks.extend(_split_long_line(line, limit))
-            continue
-
+    for line in message.split("\n"):
         if len(current_chunk) + len(line) + 1 <= limit:
             current_chunk += line + "\n"
+            continue
+
+        trimmed = current_chunk.strip()
+        if trimmed != "":
+            chunks.append(trimmed)
+        if len(line) > limit:
+            chunks.extend(_split_long_line(line, limit))
+            current_chunk = ""
         else:
-            trimmed = current_chunk.strip()
-            if trimmed != "":
-                chunks.append(trimmed)
             current_chunk = line + "\n"
 
     trimmed = current_chunk.strip()

@@ -6,7 +6,7 @@ package cache
 
 import (
 	"bytes"
-	"context"
+	"os"
 	"path/filepath"
 	"testing"
 	"testing/synctest"
@@ -61,11 +61,9 @@ func TestMemTTL(t *testing.T) {
 
 func TestJSONFile(t *testing.T) {
 	t.Parallel()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
 
 	path := filepath.Join(t.TempDir(), "store.json")
-	s, err := NewJSONFile(ctx, path, time.Hour)
+	s, err := NewJSONFile(t.Context(), path, time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +82,6 @@ func TestJSONFile(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	cancel()
 
 	reopened, err := NewJSONFile(t.Context(), path, time.Hour)
 	if err != nil {
@@ -99,6 +96,31 @@ func TestJSONFile(t *testing.T) {
 	}
 	if string(got) != "123" {
 		t.Errorf("reopened value = %q, want %q", got, "123")
+	}
+}
+
+func TestJSONFileCorruptMetrics(t *testing.T) {
+	t.Parallel()
+	for name, content := range map[string]string{
+		"incomplete": `{"gets":2,`,
+		"wrong_type": `{"gets":2,"sets":"bad"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "cache.json")
+			if err := os.WriteFile(path+".metrics.json", []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			s, err := NewJSONFile(t.Context(), path, time.Hour)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := s.Stats().TotalGets; got != 0 {
+				t.Errorf("gets after corrupt metrics = %d, want 0", got)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 

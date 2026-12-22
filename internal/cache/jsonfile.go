@@ -92,23 +92,20 @@ func NewJSONFile(ctx context.Context, path string, ttl time.Duration) (*JSONFile
 		return nil, err
 	}
 
+	metricsPath := path + ".metrics.json"
+	persisted, err := loadPersistedStats(metricsPath)
+	if err != nil {
+		return nil, err
+	}
+
 	evictCtx, cancel := context.WithCancel(ctx)
 	jf := &JSONFile{
 		path:        path,
-		metricsPath: path + ".metrics.json",
+		metricsPath: metricsPath,
 		f:           f,
 		ttl:         ttl,
+		persisted:   persisted,
 		cancel:      cancel,
-	}
-	if persisted, err := loadPersistedStats(jf.metricsPath); err == nil {
-		jf.persisted = persisted
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		_, isSyntax := errors.AsType[*json.SyntaxError](err)
-		_, isType := errors.AsType[*json.UnmarshalTypeError](err)
-		if !isSyntax && !isType {
-			cancel()
-			return nil, err
-		}
 	}
 	jf.evictExpired()
 	jf.wg.Go(func() {
@@ -135,10 +132,11 @@ func (jf *JSONFile) evictExpired() {
 	}
 }
 
-// Get retrieves the stored value and refreshes its expiration.
+// Get returns a copy of the stored value and refreshes its expiration.
 func (jf *JSONFile) Get(key string) ([]byte, error) {
 	jf.gets.Add(1)
 
+	// Avoid rewriting the cache file for a missing key.
 	var present bool
 	jf.f.Read(func(js *jsonStore) {
 		_, present = js.Data[key]
@@ -187,7 +185,7 @@ func (jf *JSONFile) Get(key string) ([]byte, error) {
 	return nil, nil
 }
 
-// Set stores a value and refreshes its expiration.
+// Set stores a copy of val and refreshes its expiration.
 func (jf *JSONFile) Set(key string, val []byte) error {
 	jf.sets.Add(1)
 	err := jf.f.Write(func(js *jsonStore) error {
@@ -282,12 +280,16 @@ func (p persistedStats) add(other persistedStats) persistedStats {
 
 func loadPersistedStats(path string) (persistedStats, error) {
 	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return persistedStats{}, nil
+	}
 	if err != nil {
 		return persistedStats{}, err
 	}
 	var stats persistedStats
 	if err := json.Unmarshal(b, &stats); err != nil {
-		return persistedStats{}, err
+		// Metrics are optional. A malformed sidecar must not hide cached values.
+		return persistedStats{}, nil
 	}
 	return stats, nil
 }

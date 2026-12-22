@@ -1,0 +1,14 @@
+update: group_command_with_mention_and_args
+-- bot.star --
+load("@starlet//tg.star", "tg")
+load("@starlet//tgbot.star", "tgbot")
+
+bot = tgbot.new(allowed_chats=[-100123])
+
+def echo(message, args):
+    tg.reply(message, "echo: " + args)
+
+bot.command("/echo", "Echo.", echo)
+
+def handle(update):
+    bot.handle(update)

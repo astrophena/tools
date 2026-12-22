@@ -156,23 +156,19 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !strings.HasSuffix(p, ".md") {
-		if rs, ok := f.(io.ReadSeeker); ok {
-			http.ServeContent(w, r, fi.Name(), fi.ModTime(), rs)
-			return
-		}
-		b, err := io.ReadAll(f)
-		if err != nil {
-			web.RespondError(w, r, fmt.Errorf("reading file: %w", err))
-			return
-		}
-		http.ServeContent(w, r, fi.Name(), fi.ModTime(), bytes.NewReader(b))
+	isMarkdown := strings.HasSuffix(p, ".md")
+	if rs, ok := f.(io.ReadSeeker); ok && !isMarkdown {
+		http.ServeContent(w, r, fi.Name(), fi.ModTime(), rs)
 		return
 	}
 
 	b, err := io.ReadAll(f)
 	if err != nil {
 		web.RespondError(w, r, fmt.Errorf("reading file: %w", err))
+		return
+	}
+	if !isMarkdown {
+		http.ServeContent(w, r, fi.Name(), fi.ModTime(), bytes.NewReader(b))
 		return
 	}
 

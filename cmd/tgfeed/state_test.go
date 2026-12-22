@@ -58,17 +58,18 @@ func TestRunLockLifecycle(t *testing.T) {
 	f1 := &fetcher{stateDir: dir}
 	f2 := &fetcher{stateDir: dir}
 
-	if err := f1.acquireRunLock(); err != nil {
+	release, err := f1.tryLockRun()
+	if err != nil {
 		t.Fatal(err)
 	}
 	if !f1.isRunLocked() {
 		t.Fatal("expected run lock to be held")
 	}
-	if err := f2.acquireRunLock(); !errors.Is(err, errAlreadyRunning) {
+	if err := f2.run(t.Context()); !errors.Is(err, errAlreadyRunning) {
 		t.Fatalf("second acquire error = %v, want %v", err, errAlreadyRunning)
 	}
 
-	if err := f1.releaseRunLock(); err != nil {
+	if err := release(); err != nil {
 		t.Fatal(err)
 	}
 	if f1.isRunLocked() {

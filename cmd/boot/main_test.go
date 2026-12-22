@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"go.astrophena.name/base/cli"
+	"go.astrophena.name/base/testutil"
+	"go.astrophena.name/base/txtar"
 )
 
 func TestRun(t *testing.T) {
@@ -141,7 +143,7 @@ func TestRun(t *testing.T) {
 
 			root := t.TempDir()
 			if !tc.noRecipe {
-				writeRecipe(t, root)
+				extractRecipe(t, root, "testdata/dotfiles.txtar")
 			}
 			if tc.setup != nil {
 				tc.setup(t, root)
@@ -186,45 +188,18 @@ func TestRun(t *testing.T) {
 	}
 }
 
-func writeRecipe(t *testing.T, root string) {
+func extractRecipe(t *testing.T, root, fixture string) {
 	t.Helper()
-
-	if err := os.MkdirAll(filepath.Join(root, "bash"), 0o755); err != nil {
+	ar, err := txtar.ParseFile(fixture)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "bash", "rc"), []byte("test\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	recipe := `# vim: ft=starlark shiftwidth=4
-
-def dotfiles():
-    fs.dir("~/local/data/bash")
-    fs.symlink("bash/rc", "~/.bashrc")
-
-def cache():
-    fs.dir("~/local/cache")
-
-task(
-    id="dotfiles",
-    name="Link dotfiles",
-    tags=["filesystem", "shell"],
-    run=dotfiles,
-)
-task(
-    id="cache",
-    name="Create cache",
-    tags=["filesystem"],
-    run=cache,
-)
-`
-	if err := os.WriteFile(filepath.Join(root, "BOOT.star"), []byte(recipe), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	testutil.ExtractTxtar(t, ar, root)
 }
 
 func TestApplySharesLockAcrossEnvironments(t *testing.T) {
 	root := t.TempDir()
-	writeRecipe(t, root)
+	extractRecipe(t, root, "testdata/dotfiles.txtar")
 	home := t.TempDir()
 	lock, err := acquireLock(rootLockPath(home, root))
 	if err != nil {
@@ -256,18 +231,8 @@ func TestApplyPreservesDestinationSymlinks(t *testing.T) {
 		}
 		return ""
 	}}
-	recipe := `def write():
-    fs.file("link", "one")
-    fs.template("other-link", "{{value}}", {"value": "two"})
-task(id="write", name="Write", run=write)
-`
-	if err := os.WriteFile(filepath.Join(root, "BOOT.star"), []byte(recipe), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	extractRecipe(t, root, "testdata/write-links.txtar")
 	for _, name := range []string{"link", "other-link"} {
-		if err := os.WriteFile(filepath.Join(root, name+".target"), []byte("original"), 0o600); err != nil {
-			t.Fatal(err)
-		}
 		if err := os.Symlink(name+".target", filepath.Join(root, name)); err != nil {
 			t.Fatal(err)
 		}

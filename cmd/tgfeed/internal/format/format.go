@@ -109,60 +109,52 @@ func CallStarlarkFormatter(ctx context.Context, formatFn *starlark.Function, ite
 // ParseFormattedMessage decodes a string or a (text, keyboard?, media?) tuple.
 // It returns a [*ValidationError] for an invalid value.
 func ParseFormattedMessage(v starlark.Value) (Rendered, error) {
-	switch val := v.(type) {
-	case starlark.String:
-		if val.GoString() == "" {
-			return Rendered{}, &ValidationError{
-				Reason: "empty_title",
-				Field:  "title",
-			}
-		}
-		return Rendered{Text: val.GoString()}, nil
-	case starlark.Tuple:
-		if len(val) < 1 || len(val) > 3 {
-			return Rendered{}, &ValidationError{
-				Reason:   "invalid_tuple_length",
-				TupleLen: len(val),
-			}
-		}
+	if text, ok := v.(starlark.String); ok {
+		v = starlark.Tuple{text}
+	}
+	val, ok := v.(starlark.Tuple)
+	if !ok {
+		return Rendered{}, &ValidationError{Reason: "invalid_type", ValueType: v.Type()}
+	}
 
-		s, ok := val[0].(starlark.String)
-		if !ok {
-			return Rendered{}, &ValidationError{
-				Reason:    "invalid_field_type",
-				Field:     "title",
-				FieldType: val[0].Type(),
-			}
-		}
-		if s.GoString() == "" {
-			return Rendered{}, &ValidationError{
-				Reason: "empty_title",
-				Field:  "title",
-			}
-		}
-
-		r := Rendered{Text: s.GoString()}
-		if len(val) >= 2 {
-			keyboard, err := parseInlineKeyboard(val[1])
-			if err != nil {
-				return Rendered{}, err
-			}
-			r.Keyboard = keyboard
-		}
-		if len(val) >= 3 {
-			media, err := parseMediaList(val[2])
-			if err != nil {
-				return Rendered{}, err
-			}
-			r.Media = media
-		}
-		return r, nil
-	default:
+	if len(val) < 1 || len(val) > 3 {
 		return Rendered{}, &ValidationError{
-			Reason:    "invalid_type",
-			ValueType: v.Type(),
+			Reason:   "invalid_tuple_length",
+			TupleLen: len(val),
 		}
 	}
+
+	s, ok := val[0].(starlark.String)
+	if !ok {
+		return Rendered{}, &ValidationError{
+			Reason:    "invalid_field_type",
+			Field:     "title",
+			FieldType: val[0].Type(),
+		}
+	}
+	if s.GoString() == "" {
+		return Rendered{}, &ValidationError{
+			Reason: "empty_title",
+			Field:  "title",
+		}
+	}
+
+	r := Rendered{Text: s.GoString()}
+	if len(val) >= 2 {
+		keyboard, err := parseInlineKeyboard(val[1])
+		if err != nil {
+			return Rendered{}, err
+		}
+		r.Keyboard = keyboard
+	}
+	if len(val) >= 3 {
+		media, err := parseMediaList(val[2])
+		if err != nil {
+			return Rendered{}, err
+		}
+		r.Media = media
+	}
+	return r, nil
 }
 
 func parseMediaList(v starlark.Value) ([]tgbot.Media, error) {

@@ -1,0 +1,14 @@
+[
+  {
+    "method": "sendMessage",
+    "args": {
+      "chat_id": -100123,
+      "entities": [],
+      "link_preview_options": {
+        "is_disabled": true
+      },
+      "reply_markup": {},
+      "text": "K\n\n"
+    }
+  }
+]

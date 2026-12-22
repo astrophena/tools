@@ -59,9 +59,8 @@ type update struct {
 	acknowledgeOnly bool
 }
 
-type feedStatusResult struct {
-	notModified bool
-	retryIn     *time.Duration
+type feedRetry struct {
+	after       time.Duration
 	rateLimited bool
 	cause       error
 }
@@ -72,9 +71,9 @@ type feedItemDecision struct {
 	skipReason stats.SkipReason
 }
 
-func (f *fetcher) fetch(ctx context.Context, fd *feed, enqueue func(*update)) (shouldRetry, rateLimited bool, retryIn time.Duration, cause error) {
+func (f *fetcher) fetch(ctx context.Context, fd *feed, enqueue func(*update)) *feedRetry {
 	if ctx.Err() != nil {
-		return false, false, 0, nil
+		return nil
 	}
 	startTime := time.Now()
 
@@ -84,7 +83,7 @@ func (f *fetcher) fetch(ctx context.Context, fd *feed, enqueue func(*update)) (s
 	}
 	if fdState.Disabled {
 		f.slog.Debug("skipping, feed is disabled", "feed", fd.url)
-		return false, false, 0, nil
+		return nil
 	}
 
 	var etag, lastModified string
@@ -96,20 +95,20 @@ func (f *fetcher) fetch(ctx context.Context, fd *feed, enqueue func(*update)) (s
 	req, err := newFeedRequest(ctx, fd, etag, lastModified, t)
 	if err != nil {
 		f.handleFetchFailure(ctx, fd.url, err)
-		return false, false, 0, nil
+		return nil
 	}
 
 	res, err := f.makeFeedRequest(req)
 	if err != nil {
 		if ctx.Err() != nil {
-			return false, false, 0, nil
+			return nil
 		}
 		if isTransientError(err) {
 			f.slog.Warn("transient network error, retrying", "feed", fd.url, "error", err)
-			return true, false, 5 * time.Second, err
+			return &feedRetry{after: 5 * time.Second, cause: err}
 		}
 		f.handleFetchFailure(ctx, fd.url, err)
-		return false, false, 0, nil
+		return nil
 	}
 	res.Body = &timingReadCloser{
 		ReadCloser: res.Body,
@@ -124,29 +123,29 @@ func (f *fetcher) fetch(ctx context.Context, fd *feed, enqueue func(*update)) (s
 		})
 	}()
 
-	status, err := f.handleFeedStatus(req, res, fd)
+	retry, err := f.handleFeedStatus(req, res, fd)
 	if err != nil {
 		if ctx.Err() != nil {
-			return false, false, 0, nil
+			return nil
 		}
 		f.handleFetchFailure(ctx, fd.url, err)
-		return false, false, 0, nil
+		return nil
 	}
-	if status.notModified {
+	if res.StatusCode == http.StatusNotModified {
 		fdState.MarkNotModified(time.Now())
-		return false, false, 0, nil
+		return nil
 	}
-	if status.retryIn != nil {
-		return true, status.rateLimited, *status.retryIn, status.cause
+	if retry != nil {
+		return retry
 	}
 
 	feedBody, err := readFeedBody(res.Body)
 	if err != nil {
 		if ctx.Err() != nil {
-			return false, false, 0, nil
+			return nil
 		}
 		f.handleFetchFailure(ctx, fd.url, err)
-		return false, false, 0, nil
+		return nil
 	}
 
 	parsedFeed, err := f.fp.Parse(bytes.NewReader(feedBody))
@@ -155,7 +154,7 @@ func (f *fetcher) fetch(ctx context.Context, fd *feed, enqueue func(*update)) (s
 			s.ParseErrorCount++
 		})
 		f.handleFetchFailure(ctx, fd.url, err)
-		return false, false, 0, nil
+		return nil
 	}
 
 	fdState.UpdateCacheHeaders(res.Header.Get("ETag"), res.Header.Get("Last-Modified"))
@@ -163,7 +162,7 @@ func (f *fetcher) fetch(ctx context.Context, fd *feed, enqueue func(*update)) (s
 	fdState.MarkFetchSuccess(time.Now())
 	f.markFetchSuccess(fd.url, len(parsedFeed.Items), startTime)
 
-	return false, false, 0, nil
+	return nil
 }
 
 func readFeedBody(r io.Reader) ([]byte, error) {
@@ -226,7 +225,7 @@ func (f *fetcher) logFeedResponse(ctx context.Context, fd *feed, res *http.Respo
 	f.slog.LogAttrs(ctx, slog.LevelDebug, "fetched feed", attrs...)
 }
 
-func (f *fetcher) handleFeedStatus(req *http.Request, res *http.Response, fd *feed) (feedStatusResult, error) {
+func (f *fetcher) handleFeedStatus(req *http.Request, res *http.Response, fd *feed) (*feedRetry, error) {
 	f.stats.WriteAccess(func(s *stats.Run) {
 		s.AddHTTPStatusClass(fd.url, res.StatusCode)
 		if res.StatusCode == http.StatusNotModified {
@@ -237,9 +236,9 @@ func (f *fetcher) handleFeedStatus(req *http.Request, res *http.Response, fd *fe
 	switch res.StatusCode {
 	case http.StatusNotModified:
 		f.slog.Debug("unmodified feed", "feed", fd.url)
-		return feedStatusResult{notModified: true}, nil
+		return nil, nil
 	case http.StatusOK:
-		return feedStatusResult{}, nil
+		return nil, nil
 	}
 
 	body, hasBody := readFeedErrorBody(res.Body)
@@ -248,7 +247,7 @@ func (f *fetcher) handleFeedStatus(req *http.Request, res *http.Response, fd *fe
 	if hasBody {
 		if d, found := retry.FromBody(req.URL.Host, body); found {
 			f.slog.Warn("rate-limited", "host", req.URL.Host, "feed", fd.url, "retry_in", d.String())
-			return feedStatusResult{retryIn: &d, rateLimited: true, cause: statusErr}, nil
+			return &feedRetry{after: d, rateLimited: true, cause: statusErr}, nil
 		}
 	}
 
@@ -256,18 +255,18 @@ func (f *fetcher) handleFeedStatus(req *http.Request, res *http.Response, fd *fe
 		if d, found := retry.After(res.Header.Get("Retry-After")); found {
 			if d <= maxRetryTime {
 				f.slog.Warn("rate-limited (Retry-After)", "feed", fd.url, "retry_in", d.String())
-				return feedStatusResult{retryIn: &d, rateLimited: true, cause: statusErr}, nil
+				return &feedRetry{after: d, rateLimited: true, cause: statusErr}, nil
 			}
 			f.slog.Warn("rate-limited (Retry-After), but wait time is too long", "feed", fd.url, "retry_in", d.String(), "max_retry_in", maxRetryTime.String())
-			return feedStatusResult{}, statusErr
+			return nil, statusErr
 		}
 	}
 
 	if res.StatusCode >= 500 && res.StatusCode < 600 {
-		return feedStatusResult{retryIn: new(5 * time.Second), cause: statusErr}, nil
+		return &feedRetry{after: 5 * time.Second, cause: statusErr}, nil
 	}
 
-	return feedStatusResult{}, statusErr
+	return nil, statusErr
 }
 
 func isTransientError(err error) bool {

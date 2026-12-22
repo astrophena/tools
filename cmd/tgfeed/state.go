@@ -256,25 +256,6 @@ func (f *fetcher) pruneFeedState(keep map[string]struct{}) {
 
 func (f *fetcher) runLockPath() string { return filepath.Join(f.stateDir, ".run.lock") }
 
-func (f *fetcher) acquireRunLock() error {
-	lockPath := f.runLockPath()
-	lock, err := filelock.Acquire(lockPath)
-	if err != nil {
-		if errors.Is(err, filelock.ErrLocked) {
-			err = errAlreadyRunning
-		}
-		return fmt.Errorf("%w: lock file exists at %s", err, lockPath)
-	}
-	f.runLock = lock
-	return nil
-}
-
-func (f *fetcher) releaseRunLock() error {
-	err := f.runLock.Close()
-	f.runLock = nil
-	return err
-}
-
 func (f *fetcher) isRunLocked() bool { return filelock.IsLocked(f.runLockPath()) }
 
 func (f *fetcher) tryLockRun() (func() error, error) {
@@ -283,4 +264,12 @@ func (f *fetcher) tryLockRun() (func() error, error) {
 		return nil, err
 	}
 	return lock.Close, nil
+}
+
+func (f *fetcher) lockForEdit() (func() error, error) {
+	release, err := f.tryLockRun()
+	if errors.Is(err, filelock.ErrLocked) {
+		return nil, fmt.Errorf("%w: lock file exists at %s", errAlreadyRunning, f.runLockPath())
+	}
+	return release, err
 }

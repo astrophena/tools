@@ -60,9 +60,6 @@ tool (
 	go.astrophena.name/base/devtools/addcopyright
 	go.astrophena.name/base/devtools/deploy
 	go.astrophena.name/base/devtools/pre-commit
-)
-
-tool (
 	go.astrophena.name/plug/cmd/plug
 	honnef.co/go/tools/cmd/staticcheck
 )

@@ -98,25 +98,16 @@ func (m *module) key(thread *starlark.Thread, b *starlark.Builtin, args starlark
 
 func generateKeyPair(abs, keyType, comment, passphrase string) error {
 	var (
-		priv crypto.PrivateKey
-		pub  crypto.PublicKey
+		priv crypto.Signer
 		err  error
 	)
 	switch keyType {
 	case "ed25519":
-		pub, priv, err = ed25519.GenerateKey(rand.Reader)
+		_, priv, err = ed25519.GenerateKey(rand.Reader)
 	case "ecdsa":
-		var key *ecdsa.PrivateKey
-		key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err == nil {
-			priv, pub = key, &key.PublicKey
-		}
+		priv, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	case "rsa":
-		var key *rsa.PrivateKey
-		key, err = rsa.GenerateKey(rand.Reader, 4096)
-		if err == nil {
-			priv, pub = key, &key.PublicKey
-		}
+		priv, err = rsa.GenerateKey(rand.Reader, 4096)
 	default:
 		return fmt.Errorf("unsupported key type %q", keyType)
 	}
@@ -135,7 +126,7 @@ func generateKeyPair(abs, keyType, comment, passphrase string) error {
 	}
 	privData := pem.EncodeToMemory(block)
 
-	sshPub, err := xssh.NewPublicKey(pub)
+	sshPub, err := xssh.NewPublicKey(priv.Public())
 	if err != nil {
 		return err
 	}

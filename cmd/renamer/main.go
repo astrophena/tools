@@ -112,44 +112,38 @@ func (a *app) rename(ctx context.Context, root *os.Root, dir string, entries, fi
 		}
 	}
 
-	n := a.start
-	for _, d := range files {
+	for i, d := range files {
 		var (
-			ext        = filepath.Ext(d.Name())
 			oldName    = d.Name()
-			newName    = fmt.Sprintf("%d%s", n, ext)
+			newName    = fmt.Sprintf("%d%s", a.start+i, filepath.Ext(oldName))
 			oldLogPath = filepath.Join(dir, oldName)
 			newLogPath = filepath.Join(dir, newName)
 		)
 
-		if a.dry {
-			if present[newName] {
-				logger.Info(ctx, "file already exists, skipping", slog.String("path", newLogPath))
-				n++
-				continue
+		occupied := present[newName]
+		if !a.dry {
+			switch _, err := root.Stat(newName); {
+			case err == nil:
+				occupied = true
+			case !errors.Is(err, fs.ErrNotExist):
+				return err
 			}
+		}
+		if occupied {
+			logger.Info(ctx, "file already exists, skipping", slog.String("path", newLogPath))
+			continue
+		}
+
+		if a.dry {
 			logger.Info(ctx, "would rename", slog.String("from", oldLogPath), slog.String("to", newLogPath))
 			delete(present, oldName)
 			present[newName] = true
-			n++
 			continue
 		}
-
-		switch _, err := root.Stat(newName); {
-		case err == nil:
-			logger.Info(ctx, "file already exists, skipping", slog.String("path", newLogPath))
-			n++
-			continue
-		case !errors.Is(err, fs.ErrNotExist):
-			return err
-		}
-
 		logger.Info(ctx, "renaming", slog.String("from", oldLogPath), slog.String("to", newLogPath))
 		if err := root.Rename(oldName, newName); err != nil {
 			return err
 		}
-
-		n++
 	}
 	return nil
 }
