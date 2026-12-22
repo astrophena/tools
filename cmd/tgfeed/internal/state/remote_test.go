@@ -6,6 +6,7 @@ package state_test
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -24,10 +25,15 @@ import (
 func testAdmin(t *testing.T) http.Handler {
 	t.Helper()
 	local := state.NewStore(state.Options{StateDir: t.TempDir(), DefaultErrorTemplate: "default"})
+	if err := local.SaveConfig(t.Context(), "feed()"); err != nil {
+		t.Fatal(err)
+	}
 	reader := stats.OpenMemory(t.Name())
 	t.Cleanup(func() { reader.Close() })
 	handler, err := admin.Handler(admin.Config{
-		Store: local, StatsStore: reader, ValidateConfig: func(context.Context, string) error { return nil },
+		Store: local, StatsStore: reader,
+		LockRun:        func() (func() error, error) { return func() error { return nil }, nil },
+		ValidateConfig: func(context.Context, string) error { return errors.New("bad config") },
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -62,8 +68,11 @@ func TestRemoteTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tmpl, err := store.LoadErrorTemplate(t.Context()); err != nil || tmpl != "default" {
-		t.Fatalf("load error template: %q, %v", tmpl, err)
+	if snap, err := store.LoadSnapshot(t.Context()); err != nil || snap.Config != "feed()" || snap.ErrorTemplate != "default" {
+		t.Errorf("load snapshot: %+v, %v", snap, err)
+	}
+	if err := store.SaveConfig(t.Context(), "invalid"); err == nil || !strings.Contains(err.Error(), "invalid config: bad config") {
+		t.Errorf("expected remote validation error, got %v", err)
 	}
 	store.Close()
 	select {
@@ -83,17 +92,20 @@ func TestRemoteUnix(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(dir)
+	srv := &http.Server{Handler: testAdmin(t)}
 	path := filepath.Join(dir, "admin.sock")
 	ln, err := net.Listen("unix", path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := &http.Server{Handler: testAdmin(t)}
 	go srv.Serve(ln)
 	defer srv.Close()
 	store, err := state.DialRemote(t.Context(), path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	store.Close()
+	defer store.Close()
+	if snap, err := store.LoadSnapshot(t.Context()); err != nil || snap.Config != "feed()" {
+		t.Fatalf("load snapshot over Unix socket: %+v, %v", snap, err)
+	}
 }

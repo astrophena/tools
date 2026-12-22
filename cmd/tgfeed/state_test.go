@@ -6,7 +6,6 @@ package main
 
 import (
 	"errors"
-	"os"
 	"strings"
 	"testing"
 )
@@ -59,19 +58,9 @@ func TestRunLockLifecycle(t *testing.T) {
 	f1 := &fetcher{stateDir: dir}
 	f2 := &fetcher{stateDir: dir}
 
-	if f1.isRunLocked() {
-		t.Fatal("expected a missing run lock to be unlocked")
-	}
-	if _, err := os.Stat(f1.runLockPath()); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("probing a missing lock created it: stat returned %v", err)
-	}
-
 	release, err := f1.tryLockRun()
 	if err != nil {
 		t.Fatal(err)
-	}
-	if !f1.isRunLocked() {
-		t.Fatal("expected run lock to be held")
 	}
 	if err := f2.run(t.Context()); !errors.Is(err, errAlreadyRunning) {
 		t.Fatalf("second acquire error = %v, want %v", err, errAlreadyRunning)
@@ -80,7 +69,11 @@ func TestRunLockLifecycle(t *testing.T) {
 	if err := release(); err != nil {
 		t.Fatal(err)
 	}
-	if f1.isRunLocked() {
-		t.Fatal("expected run lock to be released")
+	release, err = f2.tryLockRun()
+	if err != nil {
+		t.Fatalf("acquire after release: %v", err)
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
 	}
 }

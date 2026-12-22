@@ -155,8 +155,7 @@ func (f *fetcher) Run(ctx context.Context) error {
 				_, err := f.parseConfig(ctx, content)
 				return err
 			},
-			IsRunLocked: f.isRunLocked,
-			LockRun:     f.tryLockRun,
+			LockRun: f.tryLockRun,
 		})
 	case "feeds":
 		return f.listFeeds(ctx, env.Stdout)
@@ -553,8 +552,9 @@ func (f *fetcher) edit(ctx context.Context) error {
 			return err
 		}
 		defer release()
+		return f.store.SaveConfig(ctx, f.config)
 	}
-	store, err := f.openStore(ctx)
+	store, err := state.DialRemote(ctx, f.remoteURL)
 	if err != nil {
 		return err
 	}
@@ -564,7 +564,7 @@ func (f *fetcher) edit(ctx context.Context) error {
 
 func (f *fetcher) reenable(ctx context.Context, url string) error {
 	if f.remoteURL != "" {
-		store, err := f.openStore(ctx)
+		store, err := state.DialRemote(ctx, f.remoteURL)
 		if err != nil {
 			return err
 		}

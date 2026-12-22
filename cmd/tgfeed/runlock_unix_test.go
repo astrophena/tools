@@ -7,7 +7,6 @@
 package main
 
 import (
-	"os"
 	"testing"
 
 	"go.astrophena.name/base/filelock"
@@ -28,8 +27,7 @@ func TestReleaseRunLockWithDuplicate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	duplicate := os.NewFile(uintptr(fd), owner.Name())
-	defer duplicate.Close()
+	defer unix.Close(fd)
 
 	if err := releaseRunLock(owner); err != nil {
 		t.Fatal(err)

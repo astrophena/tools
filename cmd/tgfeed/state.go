@@ -160,21 +160,22 @@ func (f *fetcher) validateFeedFormat(ctx context.Context, fd *feed) error {
 	return nil
 }
 
-// openStore opens a remote session for one operation, never across an editor prompt.
-func (f *fetcher) openStore(ctx context.Context) (*state.Store, error) {
+// loadSnapshot reads a snapshot and releases the remote connection before parsing
+// the configuration or running an editor.
+func (f *fetcher) loadSnapshot(ctx context.Context) (*state.Snapshot, error) {
 	if f.remoteURL == "" {
-		return f.store, nil
+		return f.store.LoadSnapshot(ctx)
 	}
-	return state.DialRemote(ctx, f.remoteURL)
+	store, err := state.DialRemote(ctx, f.remoteURL)
+	if err != nil {
+		return nil, err
+	}
+	defer store.Close()
+	return store.LoadSnapshot(ctx)
 }
 
 func (f *fetcher) loadState(ctx context.Context) error {
-	store, err := f.openStore(ctx)
-	if err != nil {
-		return err
-	}
-	defer store.Close()
-	snapshot, err := store.LoadSnapshot(ctx)
+	snapshot, err := f.loadSnapshot(ctx)
 	if err != nil {
 		return err
 	}

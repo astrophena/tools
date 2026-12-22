@@ -58,6 +58,28 @@ func TestStateMapRoundtrip(t *testing.T) {
 	testutil.AssertEqual(t, got, input)
 }
 
+func TestRPCStateCopiesFeedMaps(t *testing.T) {
+	t.Parallel()
+	stamp := time.Unix(-1, 123).UTC()
+	feed := &Feed{
+		LastUpdated:  stamp,
+		SeenItems:    map[string]time.Time{"seen": stamp},
+		PendingItems: map[string]time.Time{"pending": stamp},
+	}
+	wire := ToRPCState(map[string]*Feed{"feed": feed, "empty": nil})
+	local := FromRPCState(wire)
+	testutil.AssertEqual(t, local["feed"], feed)
+	testutil.AssertEqual(t, local["empty"], &Feed{})
+
+	// Mutating the wire records must not change either local copy.
+	delete(wire["feed"].SeenItems, "seen")
+	delete(wire["feed"].PendingItems, "pending")
+	for _, f := range []*Feed{feed, local["feed"]} {
+		testutil.AssertEqual(t, f.SeenItems["seen"], stamp)
+		testutil.AssertEqual(t, f.PendingItems["pending"], stamp)
+	}
+}
+
 func TestFeedMarkFetchFailure(t *testing.T) {
 	t.Parallel()
 
