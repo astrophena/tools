@@ -6,7 +6,6 @@ package golang
 
 import (
 	"debug/buildinfo"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -103,7 +102,7 @@ func TestProxyUpToDateFixedVersion(t *testing.T) {
 			Version: "v1.2.3",
 		},
 	}
-	upToDate, err := proxyUpToDate(t.Context(), defaultProxyURL, "example.com/tool@v1.2.3", info)
+	upToDate, err := proxyUpToDate(t.Context(), "", "example.com/tool@v1.2.3", info)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,22 +111,36 @@ func TestProxyUpToDateFixedVersion(t *testing.T) {
 	}
 }
 
-func TestLatestModuleUsesProxy(t *testing.T) {
-	t.Parallel()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/example.com/hello/@latest" {
-			t.Errorf("request path = %q, want /example.com/hello/@latest", r.URL.Path)
-		}
-		fmt.Fprint(w, `{"Version":"v1.2.3","Time":"2026-05-30T00:00:00Z"}`)
-	}))
-	defer server.Close()
-
-	info, err := latestModule(t.Context(), server.URL, "example.com/hello")
-	if err != nil {
+func TestProxyUpToDateUsesFallback(t *testing.T) {
+	// The first HTTP proxy does not know this module. The Go command must
+	// fall back to the file proxy instead of failing at the first response.
+	empty := httptest.NewServer(http.NotFoundHandler())
+	defer empty.Close()
+	populated := t.TempDir()
+	dir := filepath.Join(populated, "example.com", "hello", "@v")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if info.Version != "v1.2.3" {
-		t.Fatalf("Version = %q, want v1.2.3", info.Version)
+	for name, content := range map[string]string{
+		"list":        "v1.2.3\n",
+		"v1.2.3.info": `{"Version":"v1.2.3","Time":"2026-05-30T00:00:00Z"}`,
+		"v1.2.3.mod":  "module example.com/hello\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("GOPROXY", empty.URL+",file://"+populated)
+	t.Setenv("GOSUMDB", "off")
+	t.Setenv("GOPRIVATE", "")
+	t.Setenv("GONOPROXY", "none")
+	t.Setenv("GOMODCACHE", t.TempDir())
+	t.Setenv("GO111MODULE", "on")
+	t.Setenv("GOWORK", "off")
+	info := &buildinfo.BuildInfo{Main: debug.Module{Path: "example.com/hello", Version: "v1.2.3"}}
+	current, err := proxyUpToDate(t.Context(), t.TempDir(), "example.com/hello@latest", info)
+	if err != nil || !current {
+		t.Fatalf("proxyUpToDate = %v, %v; want true, nil", current, err)
 	}
 }
 

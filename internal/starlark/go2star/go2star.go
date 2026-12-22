@@ -22,8 +22,9 @@ const maxDepth = 64
 var timeType = reflect.TypeFor[time.Time]()
 
 type visitKey struct {
-	ptr uintptr
-	typ reflect.Type
+	ptr    uintptr
+	typ    reflect.Type
+	length int // slices sharing the same start may contain different elements
 }
 
 // To converts Go booleans, strings, numbers, times, slices, maps, and structs
@@ -48,6 +49,10 @@ func to(val any, seen map[visitKey]bool, depth int) (starlark.Value, error) {
 	case nil:
 		return starlark.None, nil
 	case starlark.Value:
+		rv := reflect.ValueOf(v)
+		if rv.Kind() == reflect.Pointer && rv.IsNil() {
+			return starlark.None, nil
+		}
 		return v, nil
 	case time.Time:
 		return starlarktime.Time(v), nil
@@ -86,7 +91,7 @@ func to(val any, seen map[visitKey]bool, depth int) (starlark.Value, error) {
 		return starlark.Float(fl), nil
 	case reflect.Slice:
 		if rv.Len() > 0 {
-			key := visitKey{ptr: rv.Pointer(), typ: rv.Type()}
+			key := visitKey{ptr: rv.Pointer(), typ: rv.Type(), length: rv.Len()}
 			if seen[key] {
 				return nil, fmt.Errorf("cannot convert cyclic slice of type %T", val)
 			}

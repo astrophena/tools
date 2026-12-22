@@ -6,38 +6,27 @@
 package golang
 
 import (
-	"cmp"
 	"context"
 	"debug/buildinfo"
 	"errors"
 	"fmt"
 	"io/fs"
-	"net/http"
 	"os"
 	"path"
 	"path/filepath"
 	"strings"
 
-	"go.astrophena.name/base/request"
-	"go.astrophena.name/base/version"
 	boot "go.astrophena.name/tools/cmd/boot/internal"
 
 	"go.starlark.net/starlark"
 	"go.starlark.net/starlarkstruct"
-	modulepkg "golang.org/x/mod/module"
 )
 
-const (
-	defaultProxyURL = "https://proxy.golang.org"
-	defaultLDFlags  = "-s -w -buildid="
-)
+const defaultLDFlags = "-s -w -buildid="
 
 // Module returns the Starlark go module.
 func Module(rt *boot.Runtime) *starlarkstruct.Module {
-	m := &module{
-		rt:       rt,
-		proxyURL: defaultProxyURL,
-	}
+	m := &module{rt: rt}
 	return &starlarkstruct.Module{
 		Name: "go",
 		Members: starlark.StringDict{
@@ -48,8 +37,7 @@ func Module(rt *boot.Runtime) *starlarkstruct.Module {
 }
 
 type module struct {
-	rt       *boot.Runtime
-	proxyURL string
+	rt *boot.Runtime
 }
 
 type installSpec struct {
@@ -204,7 +192,7 @@ func (m *module) installUpToDate(ctx context.Context, pkg, dir string) (bool, er
 	if dir != "" {
 		return localUpToDate(ctx, dir, info), nil
 	}
-	return proxyUpToDate(ctx, m.proxyURL, pkg, info)
+	return proxyUpToDate(ctx, dir, pkg, info)
 }
 
 func binaryPath(ctx context.Context, pkg string) (string, error) {
@@ -278,7 +266,7 @@ func localUpToDate(ctx context.Context, cwd string, info *buildinfo.BuildInfo) b
 	return buildSetting(info, "vcs.revision") == head && buildSetting(info, "vcs.modified") == "false" && dirty == ""
 }
 
-func proxyUpToDate(ctx context.Context, proxyURL, pkg string, info *buildinfo.BuildInfo) (bool, error) {
+func proxyUpToDate(ctx context.Context, dir, pkg string, info *buildinfo.BuildInfo) (bool, error) {
 	if info.Main.Path == "" || info.Main.Version == "" {
 		return false, nil
 	}
@@ -286,76 +274,12 @@ func proxyUpToDate(ctx context.Context, proxyURL, pkg string, info *buildinfo.Bu
 	if hasVersion && ver != "latest" {
 		return info.Main.Version == ver, nil
 	}
-	latestVer, err := resolveLatestVersion(ctx, proxyURL, info.Main.Path)
+	// Let Go honor the same proxy chain and private-module settings as go install.
+	latestVer, err := commandText(ctx, dir, "go", "list", "-m", "-f", "{{.Version}}", "--", info.Main.Path+"@latest")
 	if err != nil {
 		return false, err
 	}
 	return info.Main.Version == latestVer, nil
-}
-
-func resolveLatestVersion(ctx context.Context, proxyURL, modPath string) (string, error) {
-	if proxyURL != "" && proxyURL != defaultProxyURL {
-		info, err := latestModule(ctx, proxyURL, modPath)
-		return info.Version, err
-	}
-	if out, err := boot.CommandOutput(ctx, "", "go", "env", "GOPROXY", "GONOPROXY", "GOPRIVATE"); err == nil {
-		lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
-		for len(lines) < 3 {
-			lines = append(lines, "")
-		}
-		goproxy, gonoproxy, goprivate := lines[0], lines[1], lines[2]
-		if modulepkg.MatchPrefixPatterns(gonoproxy, modPath) || modulepkg.MatchPrefixPatterns(goprivate, modPath) {
-			return commandText(ctx, "", "go", "list", "-m", "-f", "{{.Version}}", "--", modPath+"@latest")
-		}
-		if first := firstHTTPProxy(goproxy); first != "" {
-			info, err := latestModule(ctx, first, modPath)
-			return info.Version, err
-		}
-		if goproxy != "" {
-			return commandText(ctx, "", "go", "list", "-m", "-f", "{{.Version}}", "--", modPath+"@latest")
-		}
-	}
-	info, err := latestModule(ctx, cmp.Or(proxyURL, defaultProxyURL), modPath)
-	return info.Version, err
-}
-
-func firstHTTPProxy(goproxy string) string {
-	for entry := range strings.FieldsFuncSeq(goproxy, func(r rune) bool { return r == ',' || r == '|' }) {
-		entry = strings.TrimSpace(entry)
-		if strings.HasPrefix(entry, "https://") || strings.HasPrefix(entry, "http://") {
-			return entry
-		}
-		if entry == "direct" || entry == "off" {
-			return ""
-		}
-	}
-	return ""
-}
-
-type moduleInfo struct {
-	Version string
-}
-
-func latestModule(ctx context.Context, proxyURL, modPath string) (moduleInfo, error) {
-	escaped, err := modulepkg.EscapePath(modPath)
-	if err != nil {
-		return moduleInfo{}, err
-	}
-	info, err := request.Make[moduleInfo](ctx, request.Params{
-		Method:           http.MethodGet,
-		URL:              strings.TrimRight(proxyURL, "/") + "/" + escaped + "/@latest",
-		MaxResponseBytes: 1 << 20,
-		Headers: map[string]string{
-			"User-Agent": version.UserAgent(),
-		},
-	})
-	if err != nil {
-		return moduleInfo{}, err
-	}
-	if info.Version == "" {
-		return moduleInfo{}, fmt.Errorf("proxy returned no latest version for %s", modPath)
-	}
-	return info, nil
 }
 
 func commandText(ctx context.Context, dir string, argv ...string) (string, error) {

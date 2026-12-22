@@ -51,7 +51,7 @@ type Action struct {
 	// Describe can refine Summary after probing the host.
 	Describe func() string
 	Apply    func(context.Context, bool) (Result, error)
-	// Interactive runs the action during preparation in interactive apply mode.
+	// Interactive marks actions that use the terminal; leading prompts run during preparation.
 	Interactive bool
 	// RequiresSudo marks an action as needing sudo during apply.
 	RequiresSudo bool
@@ -201,7 +201,7 @@ func (e *Engine) Run(ctx context.Context, w io.Writer, selection Selection, opts
 			}
 		}
 
-		if opts.Interactive && !opts.DryRun && !opts.Verbose && !opts.JSON {
+		if opts.Interactive && !opts.DryRun && !opts.Verbose && !opts.JSON && !hasDeferredPrompt(runs) {
 			progress = startProgress(w, len(runs))
 		}
 		execute(ctx, runs, opts, warnings, progress)
@@ -307,6 +307,18 @@ func (r *taskRun) prepare(ctx context.Context, opts RunOptions, warnings *warnin
 		firstNonInteractive++
 	}
 	r.prepared = actions[firstNonInteractive:]
+}
+
+// Keep the progress bar from redrawing over a deferred input prompt.
+func hasDeferredPrompt(runs []taskRun) bool {
+	for _, r := range runs {
+		for _, action := range r.prepared {
+			if action.Interactive {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func summarize(runs []taskRun) summary {

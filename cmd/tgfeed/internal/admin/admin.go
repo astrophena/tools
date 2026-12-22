@@ -59,10 +59,11 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 
 	srv := &web.Server{
-		Addr:       cfg.Addr,
-		Mux:        mux,
-		StaticFS:   plughttp.StaticFS(),
-		Middleware: middleware,
+		Addr:          cfg.Addr,
+		Mux:           mux,
+		StaticFS:      plughttp.StaticFS(),
+		Middleware:    middleware,
+		NotifySystemd: true,
 	}
 
 	err = srv.ListenAndServe(srvCtx)
@@ -269,7 +270,7 @@ func (s *service) listRuns(ctx context.Context, req tgfeed.ListRunsRequest) ([]t
 		if v == 0 {
 			return nil, &tgfeed.InvalidInput{Message: "limit must be positive"}
 		}
-		limit = min(int(v), maxRunsLimit)
+		limit = int(min(v, maxRunsLimit))
 	}
 	var before *int64
 	if v, ok := req.BeforeStartedAt.Value(); ok {

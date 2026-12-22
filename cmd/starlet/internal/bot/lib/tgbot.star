@@ -353,17 +353,18 @@ def _is_username_char(ch):
 
 def _find_bot_mention(text, start=0):
     target = "@" + config.bot_username.lower()
-    lower = text.lower()
-    idx = lower.find(target, start)
+    # Keep offsets in the original UTF-8 string: lowercasing can change its byte length.
+    idx = text.find("@", start)
     for _ in range(len(text)):
         if idx == -1:
             return -1
         end = idx + len(target)
-        prev_ok = idx == 0 or not _is_username_char(text[idx - 1])
-        next_ok = end == len(text) or not _is_username_char(text[end])
-        if prev_ok and next_ok:
-            return idx
-        idx = lower.find(target, idx + 1)
+        if end <= len(text) and text[idx:end].lower() == target:
+            prev_ok = idx == 0 or not _is_username_char(text[idx - 1])
+            next_ok = end == len(text) or not _is_username_char(text[end])
+            if prev_ok and next_ok:
+                return idx
+        idx = text.find("@", idx + 1)
     return -1
 
 

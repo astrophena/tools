@@ -198,7 +198,7 @@ func (f *fetcher) makeFeedRequest(req *http.Request) (*http.Response, error) {
 	if isSpecialFeed(req.URL.String()) {
 		return f.handleSpecialFeed(req)
 	}
-	return f.httpc.Do(req)
+	return f.feedHTTPClient.Do(req)
 }
 
 func (f *fetcher) logFeedResponse(ctx context.Context, fd *feed, res *http.Response, sample stats.RequestTimingSample) {

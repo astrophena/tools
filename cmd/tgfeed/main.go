@@ -80,11 +80,12 @@ type fetcher struct {
 	tgToken       string
 
 	// initialized by doInit
-	fp        *gofeed.Parser
-	httpc     *http.Client
-	logf      func(string, ...any)
-	slog      *slog.Logger
-	slogLevel *slog.LevelVar
+	fp             *gofeed.Parser
+	httpc          *http.Client // trusted service APIs
+	feedHTTPClient *http.Client // configured feed URLs
+	logf           func(string, ...any)
+	slog           *slog.Logger
+	slogLevel      *slog.LevelVar
 
 	// loaded from state
 	config        string
@@ -479,15 +480,20 @@ func (f *fetcher) edit(ctx context.Context) error {
 	env := cli.GetEnv(ctx)
 
 	editor := env.Getenv("EDITOR")
-	if editor == "" {
+	editorParts := strings.Fields(editor)
+	if len(editorParts) == 0 {
 		return errNoEditor
 	}
-	editorParts := strings.Fields(editor)
-	editorPath, err := exec.LookPath(editorParts[0])
+	// A literal executable path may itself contain spaces.
+	editorPath, err := exec.LookPath(editor)
+	var editorArgs []string
 	if err != nil {
-		return fmt.Errorf("invalid EDITOR %q: %w", editor, err)
+		editorPath, err = exec.LookPath(editorParts[0])
+		if err != nil {
+			return fmt.Errorf("invalid EDITOR %q: %w", editor, err)
+		}
+		editorArgs = editorParts[1:]
 	}
-	editorArgs := editorParts[1:]
 
 	if err := f.loadState(ctx); err != nil {
 		return err
@@ -628,6 +634,8 @@ func newFeedHTTPClient() *http.Client {
 		Control:   rejectPrivateIP,
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// Validate the address of the feed itself, not the address of a proxy.
+	transport.Proxy = nil
 	transport.DialContext = dialer.DialContext
 	return &http.Client{
 		Timeout:   60 * time.Second,
@@ -667,7 +675,10 @@ func (f *fetcher) doInit(ctx context.Context) {
 	}
 
 	if f.httpc == nil {
-		f.httpc = newFeedHTTPClient()
+		f.httpc = &http.Client{Timeout: 60 * time.Second}
+	}
+	if f.feedHTTPClient == nil {
+		f.feedHTTPClient = newFeedHTTPClient()
 	}
 	f.fp = gofeed.NewParser()
 

@@ -175,3 +175,20 @@ func newGitRemote(t *testing.T, contents ...string) (root, remote string, revisi
 	testutil.RunGit(t, remote, "symbolic-ref", "HEAD", "refs/heads/main")
 	return root, remote, revisions
 }
+
+func TestGitPullLocalUpstream(t *testing.T) {
+	root, _, revs := newGitRemote(t, "one", "two")
+	dest := filepath.Join(root, "work")
+	testutil.RunGit(t, dest, "branch", "feature/topic", revs[1])
+	testutil.RunGit(t, dest, "checkout", "-b", "local", revs[0])
+	testutil.RunGit(t, dest, "branch", "--set-upstream-to=feature/topic")
+	h, m := newTestModule(t, root)
+	a := h.EmitOne("git.pull", m.pull, starlark.Tuple{starlark.String(dest)}, nil)
+	res, err := a.Apply(t.Context(), false)
+	if err != nil || res != boot.ResultChange {
+		t.Fatalf("git.pull = %v, %v; want change, nil", res, err)
+	}
+	if got := strings.TrimSpace(testutil.RunGitOutput(t, dest, "rev-parse", "HEAD")); got != revs[1] {
+		t.Fatalf("HEAD = %s, want %s", got, revs[1])
+	}
+}

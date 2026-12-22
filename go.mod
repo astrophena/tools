@@ -15,7 +15,6 @@ require (
 	go.astrophena.name/plug v0.3.1
 	go.starlark.net v0.0.0-20261021141710-4f4267fb140d
 	golang.org/x/crypto v0.61.0
-	golang.org/x/mod v0.43.0
 	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.49.0
 	rsc.io/markdown v0.0.0-20241212154241-6bf72452917f
@@ -44,6 +43,7 @@ require (
 	github.com/restic/chunker v0.5.0 // indirect
 	github.com/tobischo/argon2 v0.2.0 // indirect
 	golang.org/x/exp/typeparams v0.0.0-20260820142414-ca536658362e // indirect
+	golang.org/x/mod v0.43.0 // indirect
 	golang.org/x/net v0.65.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
 	golang.org/x/text v0.45.0 // indirect

@@ -10,12 +10,14 @@ permissions:
   id-token: "write"
   contents: "read"
 concurrency:
-  group: "${{ github.workflow }}-${{ github.ref }}"
-  cancel-in-progress: true
+  # Workflow completions can arrive out of commit order. Do not let an
+  # older run cancel a newer deployment or replace it in the queue.
+  group: "deploy-production"
+  queue: max
 jobs:
   deploy:
     name: "Deploy"
-    if: "${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}"
+    if: "${{ (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master') || (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success') }}"
     runs-on: "ubuntu-latest"
     steps:
       - name: "Check out"

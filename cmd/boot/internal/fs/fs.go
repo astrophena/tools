@@ -228,12 +228,21 @@ func (m *module) addFile(thread *starlark.Thread, path, content string, mode os.
 		Title:   "write " + filepath.Base(abs),
 		Summary: "file " + abs,
 		Apply: func(_ context.Context, dryRun bool) (boot.Result, error) {
-			info, err := os.Stat(abs)
+			// Update a symlink's referent, not the directory entry holding the link.
+			target := abs
+			info, err := os.Lstat(abs)
+			if err == nil && info.Mode()&os.ModeSymlink != 0 {
+				target, err = filepath.EvalSymlinks(abs)
+				if err != nil {
+					return "", fmt.Errorf("resolve symlink %s: %w", abs, err)
+				}
+				info, err = os.Stat(target)
+			}
 			if err == nil {
 				if info.IsDir() {
 					return "", errors.New("exists and is a directory")
 				}
-				got, err := os.ReadFile(abs)
+				got, err := os.ReadFile(target)
 				if err != nil {
 					return "", err
 				}
@@ -247,10 +256,10 @@ func (m *module) addFile(thread *starlark.Thread, path, content string, mode os.
 			if dryRun {
 				return boot.ResultChange, nil
 			}
-			if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return "", err
 			}
-			if err := boot.WriteFileAtomic(abs, []byte(content), mode); err != nil {
+			if err := boot.WriteFileAtomic(target, []byte(content), mode); err != nil {
 				return "", err
 			}
 			return boot.ResultChange, nil

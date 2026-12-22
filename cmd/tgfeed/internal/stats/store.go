@@ -299,10 +299,10 @@ func (s *Store) open(ctx context.Context) (*sql.DB, error) {
 	return db, nil
 }
 
-func (s *Store) initConn(ctx context.Context, conn driver.ConnPrepareContext) error {
-	execer, ok := conn.(driver.ExecerContext)
+func (s *Store) initConn(_ context.Context, conn driver.ConnPrepareContext) error {
+	sqlconn, ok := conn.(sqlite.SQLConn)
 	if !ok {
-		return nil
+		return fmt.Errorf("unexpected SQLite connection type %T", conn)
 	}
 	pragmas := []string{
 		"PRAGMA busy_timeout = 5000;",
@@ -314,12 +314,7 @@ func (s *Store) initConn(ctx context.Context, conn driver.ConnPrepareContext) er
 	} else if !s.memdb {
 		pragmas = append(pragmas, "PRAGMA journal_mode = WAL;", "PRAGMA synchronous = NORMAL;")
 	}
-	for _, stmt := range pragmas {
-		if _, err := execer.ExecContext(ctx, stmt, nil); err != nil {
-			return err
-		}
-	}
-	return nil
+	return sqlite.ExecScript(sqlconn, strings.Join(pragmas, "\n"))
 }
 
 func (s *Store) applyMigrations(ctx context.Context, db *sql.DB) error {
@@ -360,7 +355,7 @@ func (s *Store) applyMigrations(ctx context.Context, db *sql.DB) error {
 }
 
 func sqliteFileURI(path string) string {
-	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(path)}).String()
+	return (&url.URL{Scheme: "file", OmitHost: true, Path: filepath.ToSlash(path)}).String()
 }
 
 func execScript(ctx context.Context, tx *sql.Tx, script string) error {

@@ -28,6 +28,8 @@ Use -remote to read and write state through an admin API over HTTP or a Unix soc
   - ERROR_THREAD_ID selects a Telegram topic for error notifications.
   - EDITOR selects the editor for the edit command.
   - ADMIN_ADDR defaults to localhost:3000 and also accepts Unix socket paths.
+  - HTTP_PROXY, HTTPS_PROXY, and NO_PROXY apply to service API requests.
+    Configured feeds are fetched directly so tgfeed can check the destination address.
   - GITHUB_TOKEN enables tgfeed://github-notifications.
     Use a token with access to notifications; tgfeed marks them read after delivery.
 

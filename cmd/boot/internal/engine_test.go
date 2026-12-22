@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"go.starlark.net/starlark"
@@ -932,5 +933,53 @@ func TestRunModesUseConfiguredConcurrency(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestDeferredPromptsShareTerminal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{}, 2)
+		answer := make(chan struct{})
+		prompt := Action{Interactive: true, Apply: func(context.Context, bool) (Result, error) {
+			started <- struct{}{}
+			<-answer
+			return ResultSkip, nil
+		}}
+		first := Action{Apply: func(context.Context, bool) (Result, error) { return ResultSkip, nil }}
+		e := &Engine{tasks: []*task{testTask("a", first, prompt), testTask("b", first, prompt)}}
+		done := make(chan error, 1)
+		go func() {
+			done <- e.Run(t.Context(), new(bytes.Buffer), Selection{}, RunOptions{Concurrency: 2, Interactive: true})
+		}()
+		<-started
+		synctest.Wait()
+		select {
+		case <-started:
+			// Let both tasks finish before failing the test.
+			close(answer)
+			<-done
+			t.Fatal("second prompt opened before the first answer")
+		default:
+		}
+		answer <- struct{}{}
+		<-started
+		close(answer)
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestDeferredPromptStopsConcurrentBatch(t *testing.T) {
+	var after atomic.Bool
+	before := Action{Apply: func(context.Context, bool) (Result, error) { return ResultSkip, nil }}
+	prompt := Action{Interactive: true, Concurrent: true, Apply: func(context.Context, bool) (Result, error) { return ResultStop, nil }}
+	later := Action{Concurrent: true, Apply: func(context.Context, bool) (Result, error) { after.Store(true); return ResultChange, nil }}
+	e := &Engine{tasks: []*task{testTask("gate", before, prompt, later)}}
+	if err := e.Run(t.Context(), new(bytes.Buffer), Selection{}, RunOptions{Concurrency: 2, Interactive: true}); err != nil {
+		t.Fatal(err)
+	}
+	if after.Load() {
+		t.Fatal("action after a declined prompt ran in the same batch")
 	}
 }

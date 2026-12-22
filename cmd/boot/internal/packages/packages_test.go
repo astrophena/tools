@@ -460,3 +460,25 @@ exec "$@"
 		t.Fatalf("apply Describe() = %q", got)
 	}
 }
+
+func TestPacmanUpdatesPreservesLock(t *testing.T) {
+	rt, cache := newPacmanRuntime(t, map[string]string{
+		"fakeroot": "#!/bin/sh\nshift; exec \"$@\"\n",
+		"pacman":   "#!/bin/sh\n[ ! -e \"$BOOT_TEST_DBLOCK\" ] || exit 1\n",
+	})
+	dir := filepath.Join(cache, "boot", "pacman")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "db.lck")
+	if err := os.WriteFile(path, []byte("in use"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BOOT_TEST_DBLOCK", path)
+	if _, err := (pacmanManager{rt: rt}).updates(t.Context(), false); err == nil {
+		t.Fatal("package update succeeded while pacman refused the lock")
+	}
+	if b, err := os.ReadFile(path); err != nil || string(b) != "in use" {
+		t.Fatalf("existing pacman lock changed: %q, %v", b, err)
+	}
+}

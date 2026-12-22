@@ -113,6 +113,7 @@ type Interpreter struct {
 	init    atomic.Bool
 	globals starlark.StringDict
 	modules syncx.Map[ModuleKey, *loadedModule]
+	loadMu  sync.Mutex // guards loadedModule.loading
 
 	visitedMu sync.Mutex
 	visited   []ModuleKey
@@ -181,9 +182,10 @@ func resolveModule(th *starlark.Thread, ref string) (ModuleKey, error) {
 }
 
 type loadedModule struct {
-	done chan struct{}
-	dict starlark.StringDict
-	err  error
+	loading *loadedModule // the dependency currently being evaluated or waited for
+	done    chan struct{}
+	dict    starlark.StringDict
+	err     error
 }
 
 // This marker reserves a module for exec.
@@ -214,7 +216,7 @@ func (intr *Interpreter) Init(ctx context.Context) error {
 
 // LoadModule loads a file from pkg and caches its globals or error.
 // An interrupted load can be retried.
-// If the module is already being loaded in the same chain, LoadModule reports a cycle.
+// A cycle between loads is an error, even if they started on different goroutines.
 func (intr *Interpreter) LoadModule(ctx context.Context, pkg, path string) (starlark.StringDict, error) {
 	key, err := resolveModule(nil, "@"+pkg+"//"+path)
 	if err != nil {
@@ -223,9 +225,13 @@ func (intr *Interpreter) LoadModule(ctx context.Context, pkg, path string) (star
 	return intr.loadModule(ctx, key, nil)
 }
 
-func (intr *Interpreter) loadModule(ctx context.Context, key ModuleKey, stack []ModuleKey) (starlark.StringDict, error) {
-	if slices.Contains(stack, key) {
-		return nil, errors.New("cycle in the module dependency graph")
+func (intr *Interpreter) loadModule(ctx context.Context, key ModuleKey, parent *loadedModule) (starlark.StringDict, error) {
+	if parent != nil {
+		defer func() {
+			intr.loadMu.Lock()
+			parent.loading = nil
+			intr.loadMu.Unlock()
+		}()
 	}
 
 	for {
@@ -234,6 +240,22 @@ func (intr *Interpreter) loadModule(ctx context.Context, key ModuleKey, stack []
 			err:  fmt.Errorf("panic when loading %q", key),
 		}
 		existing, found := intr.modules.LoadOrStore(key, pending)
+		if existing == executedModule {
+			return nil, errors.New("the module has been exec'ed before and therefore is not loadable")
+		}
+		if parent != nil {
+			// Include dependencies owned by other goroutines, not just this
+			// goroutine's call stack. Each evaluation loads one child at a time.
+			intr.loadMu.Lock()
+			for m := existing; m != nil; m = m.loading {
+				if m == parent {
+					intr.loadMu.Unlock()
+					return nil, errors.New("cycle in the module dependency graph")
+				}
+			}
+			parent.loading = existing
+			intr.loadMu.Unlock()
+		}
 		if !found {
 			defer func() {
 				if errors.Is(pending.err, context.Canceled) || errors.Is(pending.err, context.DeadlineExceeded) {
@@ -241,11 +263,8 @@ func (intr *Interpreter) loadModule(ctx context.Context, key ModuleKey, stack []
 				}
 				close(pending.done)
 			}()
-			pending.dict, pending.err = intr.runModule(ctx, key, threadLoading, append(slices.Clip(stack), key))
+			pending.dict, pending.err = intr.runModule(ctx, key, threadLoading, pending)
 			return pending.dict, pending.err
-		}
-		if existing == executedModule {
-			return nil, errors.New("the module has been exec'ed before and therefore is not loadable")
 		}
 		select {
 		case <-existing.done:
@@ -391,7 +410,7 @@ func (intr *Interpreter) invokeLoader(key ModuleKey) (dict starlark.StringDict, 
 	return loader(key.Path)
 }
 
-func (intr *Interpreter) runModule(ctx context.Context, key ModuleKey, kind threadKind, stack []ModuleKey) (starlark.StringDict, error) {
+func (intr *Interpreter) runModule(ctx context.Context, key ModuleKey, kind threadKind, current *loadedModule) (starlark.StringDict, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -409,7 +428,7 @@ func (intr *Interpreter) runModule(ctx context.Context, key ModuleKey, kind thre
 		if err != nil {
 			return nil, err
 		}
-		dict, err := intr.loadModule(ctx, key, stack)
+		dict, err := intr.loadModule(ctx, key, current)
 		// Preserve the inner backtrace, as in exec.
 		if evalErr, ok := errors.AsType[*starlark.EvalError](err); ok {
 			err = errors.New(evalErr.Backtrace())

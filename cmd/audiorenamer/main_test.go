@@ -129,3 +129,41 @@ func TestRun(t *testing.T) {
 		},
 	})
 }
+
+func TestDryRunFreedSource(t *testing.T) {
+	t.Parallel()
+	setup := func(t *testing.T) string {
+		t.Helper()
+		dir := t.TempDir()
+		for _, pair := range [][2]string{
+			{"1.mp3", "11. Fake Track 9.mp3"},
+			{"2.mp3", "z.mp3"},
+		} {
+			b, err := os.ReadFile(filepath.Join("testdata/mp3", pair[0]))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, pair[1]), b, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	dryDir, realDir := setup(t), setup(t)
+	clitest.Run(t, func(*testing.T) *app { return new(app) }, map[string]clitest.Case[*app]{
+		"dry": {
+			Args:         []string{"-dry", dryDir},
+			WantInStderr: `"msg":"finished dry run","processed":2,"renamed":2,"existing":0`,
+			CheckFunc: func(t *testing.T, _ *app) {
+				assertDirFiles(t, dryDir, []string{"11. Fake Track 9.mp3", "z.mp3"})
+			},
+		},
+		"real": {
+			Args:         []string{realDir},
+			WantInStderr: `"msg":"finished","processed":2,"renamed":2,"existing":0`,
+			CheckFunc: func(t *testing.T, _ *app) {
+				assertDirFiles(t, realDir, []string{"5. Fake Track 3.mp3", "11. Fake Track 9.mp3"})
+			},
+		},
+	})
+}

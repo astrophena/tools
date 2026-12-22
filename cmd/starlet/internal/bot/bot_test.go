@@ -178,6 +178,36 @@ def handle(update):
 		}
 	})
 
+	t.Run("unicode_before_group_mention", func(t *testing.T) {
+		tm := testMux(t)
+		b := testBot(t, tm, map[string]string{
+			"bot.star": `
+load("@starlet//tg.star", "tg")
+load("@starlet//tgbot.star", "tgbot")
+
+bot = tgbot.new(allowed_chats=[-100123], group_mode="addressed_only")
+
+def handle(update):
+    bot.handle(update, fallback=lambda m: tg.reply(m, m["text"]))
+`,
+		})
+		mux := http.NewServeMux()
+		mux.HandleFunc("/telegram", b.HandleTelegramWebhook)
+		_, err := request.Make[request.IgnoreResponse](t.Context(), request.Params{
+			Method:     http.MethodPost,
+			URL:        "/telegram",
+			Body:       json.RawMessage(`{"message":{"message_id":2,"chat":{"id":-100123,"type":"supergroup"},"text":"K @TestBot @TESTBOT"}}`),
+			Headers:    map[string]string{"X-Telegram-Bot-Api-Secret-Token": "test"},
+			HTTPClient: testutil.MockHTTPClient(mux),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(tm.telegramCalls) != 1 || tm.telegramCalls[0].Method != "sendMessage" || strings.TrimRight(tm.telegramCalls[0].Args["text"].(string), "\n") != "K" {
+			t.Fatalf("telegramCalls = %+v, want reply with both mentions removed", tm.telegramCalls)
+		}
+	})
+
 	t.Run("group_command_with_mention_and_args", func(t *testing.T) {
 		tm := testMux(t)
 		b := testBot(t, tm, map[string]string{

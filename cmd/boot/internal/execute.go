@@ -39,7 +39,7 @@ const (
 
 func execute(ctx context.Context, runs []taskRun, opts RunOptions, warnings *warningCollector, progress *runProgress) {
 	limit := max(opts.Concurrency, 1)
-	limiter := make(actionLimiter, limit)
+	limits := executionLimits{actions: make(actionLimiter, limit), prompts: make(actionLimiter, 1)}
 	results := make(chan *taskRun)
 	byID := make(map[string]*taskRun, len(runs))
 	for i := range runs {
@@ -81,7 +81,7 @@ func execute(ctx context.Context, runs []taskRun, opts RunOptions, warnings *war
 				r.status = taskRunning
 				active++
 				go func() {
-					r.execute(ctx, opts, warnings, limiter, progress)
+					r.execute(ctx, opts, warnings, limits, progress)
 					results <- r
 				}()
 			}
@@ -105,12 +105,12 @@ func execute(ctx context.Context, runs []taskRun, opts RunOptions, warnings *war
 	}
 }
 
-func (r *taskRun) execute(ctx context.Context, opts RunOptions, warnings *warningCollector, limiter actionLimiter, progress *runProgress) {
+func (r *taskRun) execute(ctx context.Context, opts RunOptions, warnings *warningCollector, limits executionLimits, progress *runProgress) {
 	actions := r.prepared
 	for start := 0; start < len(actions) && ctx.Err() == nil; {
 		end := start + 1
-		if opts.Concurrency > 1 && actions[start].Concurrent {
-			for end < len(actions) && actions[end].Concurrent {
+		if opts.Concurrency > 1 && actions[start].Concurrent && !actions[start].Interactive {
+			for end < len(actions) && actions[end].Concurrent && !actions[end].Interactive {
 				end++
 			}
 		}
@@ -119,12 +119,12 @@ func (r *taskRun) execute(ctx context.Context, opts RunOptions, warnings *warnin
 		r.actions = append(r.actions, make([]actionResult, end-start)...)
 		batch := r.actions[offset:]
 		if len(batch) == 1 {
-			batch[0] = r.apply(ctx, &actions[start], opts.DryRun, warnings, limiter, progress)
+			batch[0] = r.apply(ctx, &actions[start], opts.DryRun, warnings, limits, progress)
 		} else {
 			var group sync.WaitGroup
 			for i := range batch {
 				group.Go(func() {
-					batch[i] = r.apply(ctx, &actions[start+i], opts.DryRun, warnings, limiter, progress)
+					batch[i] = r.apply(ctx, &actions[start+i], opts.DryRun, warnings, limits, progress)
 				})
 			}
 			group.Wait()
@@ -140,14 +140,21 @@ func (r *taskRun) execute(ctx context.Context, opts RunOptions, warnings *warnin
 	}
 }
 
-func (r *taskRun) apply(ctx context.Context, action *Action, dryRun bool, warnings *warningCollector, limiter actionLimiter, progress *runProgress) actionResult {
-	if err := limiter.acquire(ctx); err != nil {
+func (r *taskRun) apply(ctx context.Context, action *Action, dryRun bool, warnings *warningCollector, limits executionLimits, progress *runProgress) actionResult {
+	if action.Interactive && !dryRun {
+		// Hold the prompt slot across both presenting the question and reading its answer.
+		if err := limits.prompts.acquire(ctx); err != nil {
+			return actionResult{description: action.description(), err: err}
+		}
+		defer limits.prompts.release()
+	}
+	if err := limits.actions.acquire(ctx); err != nil {
 		return actionResult{
 			description: action.description(),
 			err:         err,
 		}
 	}
-	defer limiter.release()
+	defer limits.actions.release()
 	progress.startAction(action)
 	defer progress.finishAction(action)
 	return r.runAction(ctx, action, dryRun, warnings)
@@ -172,6 +179,11 @@ func taskDependency(byID map[string]*taskRun, t *task) (failed string, waiting b
 		}
 	}
 	return "", waiting
+}
+
+type executionLimits struct {
+	actions actionLimiter
+	prompts actionLimiter
 }
 
 type actionLimiter chan struct{}

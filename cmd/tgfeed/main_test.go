@@ -8,13 +8,16 @@ import (
 	"bytes"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"flag"
 	"io"
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -182,13 +185,15 @@ func newDefaultTestEnv(t *testing.T, overrides map[string]http.HandlerFunc) *tes
 
 func newTestFetcher(t *testing.T, env *testEnv) *fetcher {
 	t.Helper()
+	client := testutil.MockHTTPClient(env.mux)
 	f := &fetcher{
-		httpc:    testutil.MockHTTPClient(env.mux),
-		logf:     t.Logf,
-		ghToken:  "superdupersecret",
-		stateDir: env.stateDir,
-		tgToken:  tgToken,
-		chatID:   "test",
+		httpc:          client,
+		feedHTTPClient: client,
+		logf:           t.Logf,
+		ghToken:        "superdupersecret",
+		stateDir:       env.stateDir,
+		tgToken:        tgToken,
+		chatID:         "test",
 	}
 	f.init.Do(func() { f.doInit(t.Context()) })
 	return f
@@ -308,4 +313,63 @@ func toJSON(t *testing.T, val any) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+func TestEditEditor(t *testing.T) {
+	env := newDefaultTestEnv(t, nil)
+	editor := "  \t "
+	cliEnv := &cli.Env{Args: []string{"edit"}, Getenv: func(key string) string {
+		if key == "EDITOR" {
+			return editor
+		}
+		return ""
+	}, Stdin: strings.NewReader(""), Stdout: io.Discard, Stderr: io.Discard}
+	run := func() error { return cli.Run(cli.WithEnv(t.Context(), cliEnv), newTestFetcher(t, env)) }
+	if err := run(); !errors.Is(err, errNoEditor) {
+		t.Fatalf("blank EDITOR: got %v, want %v", err, errNoEditor)
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("fake editor is a shell script")
+	}
+	dir := t.TempDir()
+	editor = filepath.Join(dir, "editor with spaces")
+	if err := os.WriteFile(editor, []byte("#!/bin/sh\ntest -f \"$1\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFeedAndAPIProxyPolicy(t *testing.T) {
+	// Supply a local proxy as the default transport would for HTTP_PROXY.
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Host != "api.example.test" {
+			t.Errorf("unexpected proxy request: %s", r.URL)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer proxy.Close()
+	u, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := http.DefaultTransport
+	transport := orig.(*http.Transport).Clone()
+	transport.Proxy = http.ProxyURL(u)
+	http.DefaultTransport = transport
+	defer func() { http.DefaultTransport = orig; transport.CloseIdleConnections() }()
+	f := new(fetcher)
+	f.doInit(t.Context())
+	if f.feedHTTPClient.Transport.(*http.Transport).Proxy != nil {
+		t.Fatal("configured feeds would inherit the proxy")
+	}
+	res, err := f.httpc.Get("http://api.example.test/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatalf("API via proxy: %s", res.Status)
+	}
 }

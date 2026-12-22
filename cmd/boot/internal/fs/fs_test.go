@@ -324,3 +324,20 @@ func TestFSSyncTreePlanWithoutSudo(t *testing.T) {
 		t.Fatalf("sudo was invoked: %v", err)
 	}
 }
+
+func TestFSFilePreservesDanglingSymlink(t *testing.T) {
+	root, h, m := newTestModule(t)
+	link := filepath.Join(root, "link")
+	if err := os.Symlink("missing", link); err != nil {
+		t.Fatal(err)
+	}
+	action := h.EmitOne("fs.file", m.file, starlark.Tuple{starlark.String("link"), starlark.String("value")}, nil)
+	for _, dryRun := range []bool{true, false} {
+		if _, err := action.Apply(t.Context(), dryRun); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("dryRun=%v: %v, want not-exist error", dryRun, err)
+		}
+		if target, err := os.Readlink(link); err != nil || target != "missing" {
+			t.Fatalf("link changed: %q, %v", target, err)
+		}
+	}
+}

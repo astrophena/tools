@@ -439,7 +439,7 @@ func (m pacmanManager) updates(ctx context.Context, dryRun bool) ([]string, erro
 	if err := os.MkdirAll(dbpath, 0o755); err != nil {
 		return nil, err
 	}
-	_ = os.Remove(filepath.Join(dbpath, "db.lck"))
+	// pacman owns db.lck; another recipe may be syncing this same cache.
 	local := filepath.Join(dbpath, "local")
 	if _, err := os.Lstat(local); errors.Is(err, fs.ErrNotExist) {
 		if err := os.Symlink(filepath.Join(pacmanSystemDBPath(ctx), "local"), local); err != nil {

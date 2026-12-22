@@ -79,6 +79,8 @@ func (a *app) Run(ctx context.Context) error {
 	}
 
 	stripSlashes := strings.NewReplacer("/", "", "\\", "")
+	// In a dry run, remember both occupied destinations and freed sources.
+	// Names absent from the map still have their original filesystem state.
 	planned := make(map[string]bool)
 	var processed, existing, renamed int
 
@@ -121,18 +123,19 @@ func (a *app) Run(ctx context.Context) error {
 			existing++
 			return nil
 		}
-		if planned[dest] {
-			logger.Warn(ctx, "destination already exists, skipping", slog.String("from", path), slog.String("to", dest))
-			existing++
-			return nil
+		occupied, known := planned[dest]
+		if !known {
+			switch _, err := root.Lstat(dest); {
+			case err == nil:
+				occupied = true
+			case !errors.Is(err, fs.ErrNotExist):
+				return err
+			}
 		}
-		switch _, err := root.Stat(dest); {
-		case err == nil:
+		if occupied {
 			logger.Warn(ctx, "destination already exists, skipping", slog.String("from", path), slog.String("to", dest))
 			existing++
 			return nil
-		case !errors.Is(err, fs.ErrNotExist):
-			return err
 		}
 
 		logMsg := "renaming"
@@ -144,8 +147,10 @@ func (a *app) Run(ctx context.Context) error {
 			if err := root.Rename(rel, dest); err != nil {
 				return err
 			}
+		} else {
+			planned[rel] = false
+			planned[dest] = true
 		}
-		planned[dest] = true
 		renamed++
 
 		return nil

@@ -116,7 +116,7 @@ func (a *app) Run(ctx context.Context) (err error) {
 	case "plan", "check":
 		opts.DryRun = true
 	case "apply":
-		lock, err := acquireLock(rootLockPath(env, engine.Runtime.Root))
+		lock, err := acquireLock(rootLockPath(engine.Runtime.Home, engine.Runtime.Root))
 		if err != nil {
 			return err
 		}
@@ -127,19 +127,11 @@ func (a *app) Run(ctx context.Context) (err error) {
 	return engine.Run(ctx, env.Stdout, selection, opts)
 }
 
-func rootLockPath(env *cli.Env, root string) string {
+func rootLockPath(home, root string) string {
 	sum := sha256.Sum256([]byte(root))
 	name := "boot-" + hex.EncodeToString(sum[:8]) + ".lock"
-	if dir := env.Getenv("XDG_RUNTIME_DIR"); dir != "" {
-		return filepath.Join(expandHome(env, dir), "boot", name)
-	}
-	if dir := env.Getenv("XDG_STATE_HOME"); dir != "" {
-		return filepath.Join(expandHome(env, dir), "boot", name)
-	}
-	if home, err := homeDir(env); err == nil && home != "" {
-		return filepath.Join(home, ".local", "state", "boot", name)
-	}
-	return filepath.Join(os.TempDir(), name)
+	// The same user's cron and login sessions must contend for the same lock.
+	return filepath.Join(home, ".local", "state", "boot", name)
 }
 
 func acquireLock(path string) (*os.File, error) {

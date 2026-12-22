@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -213,6 +214,21 @@ func TestAdmin(t *testing.T) {
 		if _, ok := errors.AsType[*tgfeedhttp.NotFound](err); !ok {
 			t.Fatalf("expected NotFound, got %v", err)
 		}
+	})
+
+	t.Run("large_limit_is_capped", func(t *testing.T) {
+		_, client, cfg, _ := setup(t, nil)
+		for i := 1; i <= maxRunsLimit+1; i++ {
+			if err := cfg.StatsStore.SaveRun(t.Context(), &stats.Run{StartTime: time.Unix(int64(i), 0)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		runs, err := client.ListRuns(t.Context(), tgfeedhttp.ListRunsRequest{Limit: tgfeedhttp.Some(uint32(math.MaxUint32))})
+		if err != nil {
+			t.Fatal(err)
+		}
+		testutil.AssertEqual(t, len(runs), maxRunsLimit)
 	})
 
 	t.Run("native_plug_upgrade_and_schema_browser", func(t *testing.T) {

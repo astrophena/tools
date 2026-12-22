@@ -221,3 +221,66 @@ task(
 		t.Fatal(err)
 	}
 }
+
+func TestApplySharesLockAcrossEnvironments(t *testing.T) {
+	root := t.TempDir()
+	writeRecipe(t, root)
+	home := t.TempDir()
+	lock, err := acquireLock(rootLockPath(home, root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	for _, runtimeDir := range []string{"", t.TempDir()} {
+		env := &cli.Env{Args: []string{"-C", root, "apply"}, Stdout: new(bytes.Buffer), Stderr: new(bytes.Buffer), Getenv: func(key string) string {
+			switch key {
+			case "HOME":
+				return home
+			case "XDG_RUNTIME_DIR":
+				return runtimeDir
+			}
+			return ""
+		}}
+		if err := cli.Run(cli.WithEnv(t.Context(), env), new(app)); err == nil || !strings.Contains(err.Error(), "already running") {
+			t.Fatalf("with XDG_RUNTIME_DIR=%q: got %v, want locked", runtimeDir, err)
+		}
+	}
+}
+
+func TestApplyPreservesDestinationSymlinks(t *testing.T) {
+	root := t.TempDir()
+	home := t.TempDir()
+	env := &cli.Env{Args: []string{"-C", root, "apply"}, Stdout: new(bytes.Buffer), Stderr: new(bytes.Buffer), Getenv: func(key string) string {
+		if key == "HOME" {
+			return home
+		}
+		return ""
+	}}
+	recipe := `def write():
+    fs.file("link", "one")
+    fs.template("other-link", "{{value}}", {"value": "two"})
+task(id="write", name="Write", run=write)
+`
+	if err := os.WriteFile(filepath.Join(root, "BOOT.star"), []byte(recipe), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"link", "other-link"} {
+		if err := os.WriteFile(filepath.Join(root, name+".target"), []byte("original"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(name+".target", filepath.Join(root, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cli.Run(cli.WithEnv(t.Context(), env), new(app)); err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"link": "one", "other-link": "two"} {
+		if dest, err := os.Readlink(filepath.Join(root, name)); err != nil || dest != name+".target" {
+			t.Fatalf("%s no longer links to the original target: %q, %v", name, dest, err)
+		}
+		if content, err := os.ReadFile(filepath.Join(root, name+".target")); err != nil || string(content) != want {
+			t.Fatalf("%s target = %q, %v; want %q", name, content, err, want)
+		}
+	}
+}
