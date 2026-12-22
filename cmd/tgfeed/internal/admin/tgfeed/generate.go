@@ -5,5 +5,4 @@
 package tgfeed
 
 //go:generate go tool plug generate -o tgfeed_plug.go schema.plug
-//go:generate go tool plug generate -http-client -o ../tgfeedhttp/client.go schema.plug
-//go:generate go tool addcopyright
+//go:generate go -C ../../../../.. tool addcopyright

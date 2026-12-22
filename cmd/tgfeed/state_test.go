@@ -62,9 +62,6 @@ func TestRunLockLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !f1.isRunLocked() {
-		t.Fatal("expected run lock to be held")
-	}
 	if err := f2.run(t.Context()); !errors.Is(err, errAlreadyRunning) {
 		t.Fatalf("second acquire error = %v, want %v", err, errAlreadyRunning)
 	}
@@ -72,7 +69,11 @@ func TestRunLockLifecycle(t *testing.T) {
 	if err := release(); err != nil {
 		t.Fatal(err)
 	}
-	if f1.isRunLocked() {
-		t.Fatal("expected run lock to be released")
+	release, err = f2.tryLockRun()
+	if err != nil {
+		t.Fatalf("acquire after release: %v", err)
+	}
+	if err := release(); err != nil {
+		t.Fatal(err)
 	}
 }

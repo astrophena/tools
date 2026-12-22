@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"net/http"
 	"sync"
 	"time"
@@ -38,7 +37,6 @@ type Config struct {
 	Store          *state.Store
 	StatsStore     *stats.Store
 	ValidateConfig func(ctx context.Context, content string) error
-	IsRunLocked    func() bool
 	LockRun        func() (func() error, error)
 }
 
@@ -95,15 +93,14 @@ func newMux(cfg Config) (*http.ServeMux, *plug.Server, *plugupgrade.Server, erro
 	if cfg.ValidateConfig == nil {
 		return nil, nil, nil, errors.New("admin requires a config validator")
 	}
-	if cfg.IsRunLocked == nil {
-		cfg.IsRunLocked = func() bool { return false }
+	if cfg.LockRun == nil {
+		return nil, nil, nil, errors.New("admin requires a run lock")
 	}
 
 	svc := &service{
 		store:          cfg.Store,
 		statsStore:     cfg.StatsStore,
 		validateConfig: cfg.ValidateConfig,
-		isRunLocked:    cfg.IsRunLocked,
 		lockRun:        cfg.LockRun,
 	}
 
@@ -116,9 +113,9 @@ func newMux(cfg Config) (*http.ServeMux, *plug.Server, *plugupgrade.Server, erro
 		return nil, nil, nil, fmt.Errorf("create plug server: %w", err)
 	}
 	if err := tgfeed.RegisterHandlers(plugSrv, tgfeed.Handlers{
-		GetConfig:        svc.getConfig,
+		GetConfig:        cfg.Store.LoadConfig,
 		SetConfig:        svc.setConfig,
-		GetErrorTemplate: svc.getErrorTemplate,
+		GetErrorTemplate: cfg.Store.LoadErrorTemplate,
 		SetErrorTemplate: svc.setErrorTemplate,
 		GetState:         svc.getState,
 		SetState:         svc.setState,
@@ -156,7 +153,6 @@ type service struct {
 	store          *state.Store
 	statsStore     *stats.Store
 	validateConfig func(context.Context, string) error
-	isRunLocked    func() bool
 	lockRun        func() (func() error, error)
 }
 
@@ -164,29 +160,17 @@ func (s *service) withWriteLock(target string, fn func() error) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	if s.lockRun != nil {
-		release, err := s.lockRun()
-		if err != nil {
-			if errors.Is(err, filelock.ErrLocked) {
-				return &tgfeed.Conflict{
-					Message: fmt.Sprintf("cannot modify %s: run is in progress", target),
-				}
-			}
-			return fmt.Errorf("acquire run lock: %w", err)
-		}
-		if release != nil {
-			defer release()
-		}
-	} else if s.isRunLocked() {
-		return &tgfeed.Conflict{
-			Message: fmt.Sprintf("cannot modify %s: run is in progress", target),
-		}
+	release, err := s.lockRun()
+	if errors.Is(err, filelock.ErrLocked) {
+		return &tgfeed.Conflict{Message: fmt.Sprintf("cannot modify %s: run is in progress", target)}
+	}
+	if err != nil {
+		return fmt.Errorf("acquire run lock: %w", err)
+	}
+	if release != nil {
+		defer release()
 	}
 	return fn()
-}
-
-func (s *service) getConfig(ctx context.Context) (string, error) {
-	return s.store.LoadConfig(ctx)
 }
 
 func (s *service) setConfig(ctx context.Context, req tgfeed.SetConfigRequest) error {
@@ -199,10 +183,6 @@ func (s *service) setConfig(ctx context.Context, req tgfeed.SetConfigRequest) er
 		}
 		return nil
 	})
-}
-
-func (s *service) getErrorTemplate(ctx context.Context) (string, error) {
-	return s.store.LoadErrorTemplate(ctx)
 }
 
 func (s *service) setErrorTemplate(ctx context.Context, req tgfeed.SetErrorTemplateRequest) error {
@@ -219,24 +199,12 @@ func (s *service) getState(ctx context.Context) (map[string]tgfeed.FeedState, er
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]tgfeed.FeedState, len(st))
-	for url, f := range st {
-		if f == nil {
-			out[url] = tgfeed.FeedState{}
-			continue
-		}
-		out[url] = toRPCFeedState(f)
-	}
-	return out, nil
+	return state.ToRPCState(st), nil
 }
 
 func (s *service) setState(ctx context.Context, req tgfeed.SetStateRequest) error {
 	return s.withWriteLock("state", func() error {
-		st := make(map[string]*state.Feed, len(req.State))
-		for url, f := range req.State {
-			st[url] = fromRPCFeedState(f)
-		}
-		if err := s.store.SaveState(ctx, st); err != nil {
+		if err := s.store.SaveState(ctx, state.FromRPCState(req.State)); err != nil {
 			return fmt.Errorf("write state: %w", err)
 		}
 		return nil
@@ -303,38 +271,6 @@ func (s *service) getRun(ctx context.Context, req tgfeed.GetRunRequest) (tgfeed.
 		return tgfeed.Run{}, err
 	}
 	return toRPCRun(req.StartedAtUnix, run), nil
-}
-
-func toRPCFeedState(f *state.Feed) tgfeed.FeedState {
-	return tgfeed.FeedState{
-		Disabled:              f.Disabled,
-		DisabledNotifyPending: f.DisabledNotifyPending,
-		LastUpdated:           f.LastUpdated,
-		LastModified:          f.LastModified,
-		Etag:                  f.ETag,
-		ErrorCount:            int64(f.ErrorCount),
-		LastError:             f.LastError,
-		SeenItems:             maps.Clone(f.SeenItems),
-		PendingItems:          maps.Clone(f.PendingItems),
-		FetchCount:            f.FetchCount,
-		FetchFailCount:        f.FetchFailCount,
-	}
-}
-
-func fromRPCFeedState(f tgfeed.FeedState) *state.Feed {
-	return &state.Feed{
-		Disabled:              f.Disabled,
-		DisabledNotifyPending: f.DisabledNotifyPending,
-		LastUpdated:           f.LastUpdated,
-		LastModified:          f.LastModified,
-		ETag:                  f.Etag,
-		ErrorCount:            int(f.ErrorCount),
-		LastError:             f.LastError,
-		SeenItems:             maps.Clone(f.SeenItems),
-		PendingItems:          maps.Clone(f.PendingItems),
-		FetchCount:            f.FetchCount,
-		FetchFailCount:        f.FetchFailCount,
-	}
 }
 
 func toRPCPercentileStats(p stats.PercentileStats) tgfeed.PercentileStats {

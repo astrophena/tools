@@ -34,6 +34,7 @@ func TestRunNotifiesSystemd(t *testing.T) {
 			Store:          state.NewStore(state.Options{StateDir: dir}),
 			StatsStore:     stats.OpenReader(dir),
 			ValidateConfig: func(context.Context, string) error { return nil },
+			LockRun:        func() (func() error, error) { return nil, nil },
 		})
 	}()
 	defer func() {

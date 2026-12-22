@@ -6,8 +6,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"flag"
 	"io"
 	"io/fs"
@@ -20,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/fstest"
 
@@ -27,7 +30,9 @@ import (
 	"go.astrophena.name/base/cli/clitest"
 	"go.astrophena.name/base/testutil"
 	"go.astrophena.name/base/txtar"
+	"go.astrophena.name/tools/cmd/tgfeed/internal/admin"
 	"go.astrophena.name/tools/cmd/tgfeed/internal/state"
+	"go.astrophena.name/tools/cmd/tgfeed/internal/stats"
 )
 
 var updateGolden = flag.Bool("update", false, "update golden files in testdata")
@@ -112,43 +117,116 @@ test -f "$1"
 	}, cases)
 }
 
-func TestRemoteClientDoesNotCreateStateDir(t *testing.T) {
+func TestRemoteCLI(t *testing.T) {
 	t.Parallel()
-
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/config", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`"feed(url=\"https://example.com/feed.xml\")"`))
-	})
-	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{}`))
-	})
-	mux.HandleFunc("/api/error-template", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`"test"`))
-	})
-	server := httptest.NewServer(mux)
-	t.Cleanup(server.Close)
-
-	xdgStateHome := t.TempDir()
-	env := &cli.Env{
-		Args: []string{"-remote", server.URL, "feeds"},
-		Getenv: func(key string) string {
-			if key == "XDG_STATE_HOME" {
-				return xdgStateHome
-			}
-			return ""
-		},
-		Stdin:  strings.NewReader(""),
-		Stdout: io.Discard,
-		Stderr: io.Discard,
+	serverState := &fetcher{stateDir: t.TempDir()}
+	local := state.NewStore(state.Options{StateDir: serverState.stateDir, DefaultErrorTemplate: "default"})
+	const feed = "https://example.com/feed.xml"
+	if err := local.SaveConfig(t.Context(), `feed(url="https://example.com/feed.xml")`); err != nil {
+		t.Fatal(err)
 	}
-	if err := cli.Run(cli.WithEnv(t.Context(), env), new(fetcher)); err != nil {
+	if err := local.SaveState(t.Context(), map[string]*state.Feed{feed: {Disabled: true, ErrorCount: 3}}); err != nil {
+		t.Fatal(err)
+	}
+	statsStore := stats.OpenMemory(t.Name())
+	defer statsStore.Close()
+	handler, err := admin.Handler(admin.Config{
+		Store:          local,
+		StatsStore:     statsStore,
+		LockRun:        serverState.tryLockRun,
+		ValidateConfig: func(context.Context, string) error { return nil },
+	})
+	if err != nil {
 		t.Fatal(err)
 	}
 
-	if _, err := os.Stat(filepath.Join(xdgStateHome, "tgfeed")); !os.IsNotExist(err) {
+	var upgrades atomic.Int32
+	handler = http.StripPrefix("/prefix", handler)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/prefix/plug" || !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+			t.Errorf("expected a WebSocket upgrade, got %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		upgrades.Add(1)
+		handler.ServeHTTP(w, r)
+	}))
+	defer server.Close()
+	base := server.URL + "/prefix"
+	endpoint := "ws" + strings.TrimPrefix(base, "http") + "/plug"
+	vars := map[string]string{"XDG_STATE_HOME": t.TempDir()}
+	var input io.Reader = strings.NewReader("")
+	run := func(remote string, args ...string) (string, error) {
+		var out bytes.Buffer
+		env := &cli.Env{
+			Args:   append([]string{"-remote", remote}, args...),
+			Getenv: func(key string) string { return vars[key] },
+			Stdin:  input,
+			Stdout: &out,
+			Stderr: io.Discard,
+		}
+		err := cli.Run(cli.WithEnv(t.Context(), env), new(fetcher))
+		return out.String(), err
+	}
+	out, err := run(base, "feeds")
+	if err != nil || !strings.Contains(out, feed) || !strings.Contains(out, "disabled") {
+		t.Fatalf("feeds: output %q, err %v", out, err)
+	}
+	testutil.AssertEqual(t, upgrades.Load(), int32(1)) // All three reads use one connection.
+	if _, err := os.Stat(serverState.runLockPath()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("reading feeds created a run lock: %v", err)
+	}
+	release, err := serverState.tryLockRun()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, conflict := run(endpoint, "reenable", feed)
+	if err := release(); err != nil {
+		t.Fatal(err)
+	}
+	if conflict == nil || !strings.Contains(conflict.Error(), "run is in progress") {
+		t.Fatalf("expected run lock conflict, got %v", conflict)
+	}
+	if _, err := run(endpoint, "reenable", "missing"); !errors.Is(err, errNoFeed) {
+		t.Fatalf("expected errNoFeed, got %v", err)
+	}
+	if _, err := run(endpoint, "reenable", feed); err != nil {
+		t.Fatal(err)
+	}
+	feeds, err := local.LoadState(t.Context())
+	if err != nil || feeds[feed] == nil || feeds[feed].Disabled || feeds[feed].ErrorCount != 0 {
+		t.Fatalf("reenable: feeds %v, err %v", feeds, err)
+	}
+
+	if runtime.GOOS != "windows" {
+		editor := filepath.Join(t.TempDir(), "editor")
+		vars["EDITOR"] = editor
+		if err := os.WriteFile(editor, []byte("#!/bin/sh\nprintf '\\n# edited\\n' >> \"$1\"\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// With a real file descriptor, os/exec leaves the answer for the CLI.
+		answersPath := filepath.Join(filepath.Dir(editor), "answers")
+		if err := os.WriteFile(answersPath, []byte("yes\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		answers, err := os.Open(answersPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer answers.Close()
+		input = answers
+		before := upgrades.Load()
+		if _, err := run(base, "edit"); err != nil {
+			t.Fatal(err)
+		}
+		testutil.AssertEqual(t, upgrades.Load()-before, int32(2)) // Read and save are separate sessions.
+		conf, err := local.LoadConfig(t.Context())
+		if err != nil || !strings.Contains(conf, "# edited") {
+			t.Fatalf("edit: config %q, err %v", conf, err)
+		}
+	}
+
+	if _, err := os.Stat(filepath.Join(vars["XDG_STATE_HOME"], "tgfeed")); !os.IsNotExist(err) {
 		t.Fatalf("remote client created state directory: %v", err)
 	}
 }

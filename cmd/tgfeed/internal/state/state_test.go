@@ -7,17 +7,17 @@ package state
 import (
 	"errors"
 	"maps"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
 	"go.astrophena.name/base/testutil"
 )
+
+// DialRemoteWithTLS exposes TLS configuration to the external integration tests.
+var DialRemoteWithTLS = dialRemote
 
 func TestStoreLoadSnapshotLocalFallbackTemplate(t *testing.T) {
 	t.Parallel()
@@ -58,27 +58,25 @@ func TestStateMapRoundtrip(t *testing.T) {
 	testutil.AssertEqual(t, got, input)
 }
 
-func TestStoreRemoteErrorPropagation(t *testing.T) {
+func TestRPCStateCopiesFeedMaps(t *testing.T) {
 	t.Parallel()
+	stamp := time.Unix(-1, 123).UTC()
+	feed := &Feed{
+		LastUpdated:  stamp,
+		SeenItems:    map[string]time.Time{"seen": stamp},
+		PendingItems: map[string]time.Time{"pending": stamp},
+	}
+	wire := ToRPCState(map[string]*Feed{"feed": feed, "empty": nil})
+	local := FromRPCState(wire)
+	testutil.AssertEqual(t, local["feed"], feed)
+	testutil.AssertEqual(t, local["empty"], &Feed{})
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/config" {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			w.Write([]byte(`{"code":"bad_request","message":"bad config"}`))
-			return
-		}
-		w.WriteHeader(http.StatusNotFound)
-	}))
-	defer srv.Close()
-
-	store := NewStore(Options{
-		RemoteURL:  srv.URL,
-		HTTPClient: srv.Client(),
-	})
-	_, err := store.LoadSnapshot(t.Context())
-	if err == nil || !strings.Contains(err.Error(), "bad config") {
-		t.Fatalf("expected propagated remote error, got %v", err)
+	// Mutating the wire records must not change either local copy.
+	delete(wire["feed"].SeenItems, "seen")
+	delete(wire["feed"].PendingItems, "pending")
+	for _, f := range []*Feed{feed, local["feed"]} {
+		testutil.AssertEqual(t, f.SeenItems["seen"], stamp)
+		testutil.AssertEqual(t, f.PendingItems["pending"], stamp)
 	}
 }
 

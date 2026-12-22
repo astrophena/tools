@@ -160,8 +160,22 @@ func (f *fetcher) validateFeedFormat(ctx context.Context, fd *feed) error {
 	return nil
 }
 
+// loadSnapshot reads a snapshot and releases the remote connection before parsing
+// the configuration or running an editor.
+func (f *fetcher) loadSnapshot(ctx context.Context) (*state.Snapshot, error) {
+	if f.remoteURL == "" {
+		return f.store.LoadSnapshot(ctx)
+	}
+	store, err := state.DialRemote(ctx, f.remoteURL)
+	if err != nil {
+		return nil, err
+	}
+	defer store.Close()
+	return store.LoadSnapshot(ctx)
+}
+
 func (f *fetcher) loadState(ctx context.Context) error {
-	snapshot, err := f.store.LoadSnapshot(ctx)
+	snapshot, err := f.loadSnapshot(ctx)
 	if err != nil {
 		return err
 	}
@@ -256,14 +270,12 @@ func (f *fetcher) pruneFeedState(keep map[string]struct{}) {
 
 func (f *fetcher) runLockPath() string { return filepath.Join(f.stateDir, ".run.lock") }
 
-func (f *fetcher) isRunLocked() bool { return filelock.IsLocked(f.runLockPath()) }
-
 func (f *fetcher) tryLockRun() (func() error, error) {
 	lock, err := filelock.Acquire(f.runLockPath())
 	if err != nil {
 		return nil, err
 	}
-	return lock.Close, nil
+	return func() error { return releaseRunLock(lock) }, nil
 }
 
 func (f *fetcher) lockForEdit() (func() error, error) {
