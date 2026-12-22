@@ -1,0 +1,17 @@
+{
+  "message": {
+    "message_id": 2,
+    "chat": {
+      "id": -100123,
+      "type": "supergroup"
+    },
+    "text": "/echo@TestBot hello world",
+    "entities": [
+      {
+        "type": "bot_command",
+        "offset": 0,
+        "length": 13
+      }
+    ]
+  }
+}

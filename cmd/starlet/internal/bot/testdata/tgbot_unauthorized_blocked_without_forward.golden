@@ -1,0 +1,12 @@
+[
+  {
+    "method": "setMyCommands",
+    "args": {
+      "commands": [],
+      "scope": {
+        "chat_id": 999999,
+        "type": "chat"
+      }
+    }
+  }
+]

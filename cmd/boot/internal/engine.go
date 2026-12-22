@@ -51,7 +51,7 @@ type Action struct {
 	// Describe can refine Summary after probing the host.
 	Describe func() string
 	Apply    func(context.Context, bool) (Result, error)
-	// Interactive runs the action during preparation in interactive apply mode.
+	// Interactive marks actions that use the terminal; leading prompts run during preparation.
 	Interactive bool
 	// RequiresSudo marks an action as needing sudo during apply.
 	RequiresSudo bool
@@ -178,19 +178,24 @@ func (e *Engine) Run(ctx context.Context, w io.Writer, selection Selection, opts
 		return err
 	}
 	runs := make([]taskRun, len(tasks))
+	byID := make(map[string]*taskRun, len(tasks))
 	for i, t := range tasks {
 		runs[i].task = t
+		byID[t.id] = &runs[i]
 	}
 
 	warnings := &warningCollector{}
 	var progress *runProgress
-	if prepare(ctx, runs, opts, warnings) {
+	if prepare(ctx, runs, byID, opts, warnings) {
+		stopSudo := func() {}
 		if !opts.DryRun {
 			promptOutput := w
 			if opts.JSON {
 				promptOutput = io.Discard
 			}
-			if err := e.prepareSudo(ctx, promptOutput, runs); err != nil {
+			var err error
+			stopSudo, err = e.prepareSudo(ctx, promptOutput, runs)
+			if err != nil {
 				if canceled := ctx.Err(); canceled != nil {
 					return canceled
 				}
@@ -198,10 +203,11 @@ func (e *Engine) Run(ctx context.Context, w io.Writer, selection Selection, opts
 			}
 		}
 
-		if opts.Interactive && !opts.DryRun && !opts.Verbose && !opts.JSON {
+		if opts.Interactive && !opts.DryRun && !opts.Verbose && !opts.JSON && !hasDeferredPrompt(runs) {
 			progress = startProgress(w, len(runs))
 		}
-		execute(ctx, runs, opts, warnings, progress)
+		execute(ctx, runs, byID, opts, warnings, progress)
+		stopSudo()
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -243,13 +249,14 @@ func (e *Engine) Run(ctx context.Context, w io.Writer, selection Selection, opts
 	return nil
 }
 
-func prepare(ctx context.Context, runs []taskRun, opts RunOptions, warnings *warningCollector) bool {
+func prepare(ctx context.Context, runs []taskRun, byID map[string]*taskRun, opts RunOptions, warnings *warningCollector) bool {
 	for i := range runs {
 		if ctx.Err() != nil {
 			return false
 		}
 		r := &runs[i]
-		r.prepare(ctx, opts, warnings)
+		depFailed, _ := taskDependency(byID, r.task)
+		r.prepare(ctx, opts, warnings, depFailed != "")
 		if r.status == taskPrepareFailed && opts.FailFast && !r.task.continueOnError {
 			return false
 		}
@@ -257,7 +264,7 @@ func prepare(ctx context.Context, runs []taskRun, opts RunOptions, warnings *war
 	return ctx.Err() == nil
 }
 
-func (r *taskRun) prepare(ctx context.Context, opts RunOptions, warnings *warningCollector) {
+func (r *taskRun) prepare(ctx context.Context, opts RunOptions, warnings *warningCollector, depFailed bool) {
 	t := r.task
 	var actions []Action
 	thread := &starlark.Thread{
@@ -274,22 +281,17 @@ func (r *taskRun) prepare(ctx context.Context, opts RunOptions, warnings *warnin
 	}
 
 	r.status = taskPending
-	if !opts.Interactive || opts.DryRun {
+	if !opts.Interactive || opts.DryRun || depFailed {
 		r.prepared = actions
 		return
 	}
 
-	// Run interactive actions before sudo prompting and parallel execution.
-	pending := actions[:0]
-	for i := range actions {
+	// Run leading interactive actions before sudo prompting and parallel execution.
+	for len(actions) > 0 && actions[0].Interactive {
 		if ctx.Err() != nil {
 			return
 		}
-		if !actions[i].Interactive {
-			pending = append(pending, actions[i])
-			continue
-		}
-		result := r.runAction(ctx, &actions[i], false, warnings)
+		result := r.runAction(ctx, &actions[0], false, warnings)
 		r.actions = append(r.actions, result)
 		switch {
 		case result.err != nil:
@@ -299,9 +301,21 @@ func (r *taskRun) prepare(ctx context.Context, opts RunOptions, warnings *warnin
 			r.status = taskSkipped
 			return
 		}
+		actions = actions[1:]
 	}
-	clear(actions[len(pending):])
-	r.prepared = pending
+	r.prepared = actions
+}
+
+// Keep the progress bar from redrawing over a deferred input prompt.
+func hasDeferredPrompt(runs []taskRun) bool {
+	for _, r := range runs {
+		for _, action := range r.prepared {
+			if action.Interactive {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func summarize(runs []taskRun) summary {

@@ -1,0 +1,9 @@
+update: unicode_before_group_mention
+-- bot.star --
+load("@starlet//tg.star", "tg")
+load("@starlet//tgbot.star", "tgbot")
+
+bot = tgbot.new(allowed_chats=[-100123], group_mode="addressed_only")
+
+def handle(update):
+    bot.handle(update, fallback=lambda m: tg.reply(m, m["text"]))

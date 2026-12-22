@@ -52,7 +52,13 @@ def _reply(message, text, reply_markup=None, link_preview=False):
 
 def _as_code(value, language=""):
     """Formats a value as a Markdown fenced code block."""
-    return "```{}\n{}\n```\n".format(language, value)
+    text = str(value)
+    fence = "```"
+    for _ in range(len(text)):
+        if fence not in text:
+            break
+        fence += "`"
+    return "{}{}\n{}\n{}\n".format(fence, language, text, fence)
 
 
 def _reply_code(message, value, language=""):
@@ -117,6 +123,22 @@ def _get_largest_photo_file(message):
     return telegram.get_file(photos[-1]["file_id"])
 
 
+def _split_long_line(line, limit):
+    parts = []
+    cur = []
+    cur_len = 0
+    for cp in line.codepoints():
+        if cur_len + len(cp) > limit and len(cur) > 0:
+            parts.append("".join(cur))
+            cur = []
+            cur_len = 0
+        cur.append(cp)
+        cur_len += len(cp)
+    if len(cur) > 0:
+        parts.append("".join(cur))
+    return parts
+
+
 def _split_message(message):
     """Splits long messages at line breaks where possible."""
     limit = 4096
@@ -125,26 +147,23 @@ def _split_message(message):
 
     chunks = []
     current_chunk = ""
-    lines = message.split("\n")
-
-    for line in lines:
-        if len(line) > limit:
-            if current_chunk != "":
-                chunks.append(current_chunk.strip())
-                current_chunk = ""
-            for i in range(0, len(line), limit):
-                chunks.append(line[i : i + limit])
-            continue
-
+    for line in message.split("\n"):
         if len(current_chunk) + len(line) + 1 <= limit:
             current_chunk += line + "\n"
+            continue
+
+        trimmed = current_chunk.strip()
+        if trimmed != "":
+            chunks.append(trimmed)
+        if len(line) > limit:
+            chunks.extend(_split_long_line(line, limit))
+            current_chunk = ""
         else:
-            if current_chunk != "":
-                chunks.append(current_chunk.strip())
             current_chunk = line + "\n"
 
-    if current_chunk != "":
-        chunks.append(current_chunk.strip())
+    trimmed = current_chunk.strip()
+    if trimmed != "":
+        chunks.append(trimmed)
     return chunks
 
 

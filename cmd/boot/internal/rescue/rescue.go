@@ -112,11 +112,13 @@ func (m *module) update(thread *starlark.Thread, b *starlark.Builtin, args starl
 			}
 			built := builtImages[0].path
 			target := filepath.Join(esp, filepath.Base(built))
-			if err := runSudo(ctx, m.rt, "cp", built, target); err != nil {
+			if err := runSudo(ctx, m.rt, "cp", "--", built, target); err != nil {
 				return "", err
 			}
-			if err := runSudo(ctx, m.rt, "sbctl", "sign", "-s", target); err != nil {
-				runSudo(ctx, m.rt, "rm", "-f", target)
+			if err := runSudo(ctx, m.rt, "sbctl", "sign", "-s", "--", target); err != nil {
+				cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				_ = runSudo(cleanCtx, m.rt, "rm", "-f", "--", target)
+				cancel()
 				return "", err
 			}
 			if err := prune(ctx, m.rt, esp, keep); err != nil {
@@ -188,10 +190,10 @@ func prune(ctx context.Context, rt *boot.Runtime, esp string, keep int) error {
 		return nil
 	}
 	for _, img := range images[keep:] {
-		if err := runSudo(ctx, rt, "rm", "-f", img.path); err != nil {
+		if err := runSudo(ctx, rt, "rm", "-f", "--", img.path); err != nil {
 			return err
 		}
-		runSudo(ctx, rt, "sbctl", "remove-file", img.path)
+		_ = runSudo(ctx, rt, "sbctl", "remove-file", "--", img.path)
 	}
 	return nil
 }
@@ -260,7 +262,7 @@ func pruneOutput(ctx context.Context, rt *boot.Runtime, dir string, keep int) er
 	}
 	for _, build := range builds[keep:] {
 		for _, path := range build.paths {
-			if err := runSudo(ctx, rt, "rm", "-f", path); err != nil {
+			if err := runSudo(ctx, rt, "rm", "-f", "--", path); err != nil {
 				return err
 			}
 		}

@@ -2,387 +2,439 @@
 // Use of this source code is governed by the ISC
 // license that can be found in the LICENSE.md file.
 
-//go:generate deno run -A build.ts
-//go:generate go tool templ fmt .
-//go:generate go tool templ generate -include-version=false
-
-// Package admin serves the tgfeed dashboard and API.
+// Package admin serves the tgfeed Plug RPC admin server and schema browser.
 package admin
 
 import (
 	"context"
 	"database/sql"
-	"embed"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
+	"maps"
 	"net/http"
-	"strconv"
+	"sync"
+	"time"
 
+	"go.astrophena.name/base/filelock"
 	"go.astrophena.name/base/web"
+	"go.astrophena.name/plug"
+	"go.astrophena.name/plug/plughttp"
+	"go.astrophena.name/plug/plugupgrade"
+	"go.astrophena.name/tools/cmd/tgfeed/internal/admin/tgfeed"
 	"go.astrophena.name/tools/cmd/tgfeed/internal/state"
 	"go.astrophena.name/tools/cmd/tgfeed/internal/stats"
 )
 
-var (
-	errConflict      = web.StatusErr(http.StatusConflict)
-	errInvalidConfig = errors.New("invalid config")
+const (
+	maxAdminBodyBytes = 4 << 20
+	defaultRunsLimit  = 20
+	maxRunsLimit      = 1000
 )
 
-// Config configures the tgfeed admin HTTP server.
+// Config configures the tgfeed admin server.
 type Config struct {
 	Addr           string
 	Store          *state.Store
 	StatsStore     *stats.Store
 	ValidateConfig func(ctx context.Context, content string) error
 	IsRunLocked    func() bool
-	// StaticHashName defaults to [web.StaticHashName].
-	StaticHashName func(context.Context, string) string
+	LockRun        func() (func() error, error)
 }
 
-// Handler returns an HTTP handler serving the tgfeed admin UI and API.
-func Handler(cfg Config) (*http.ServeMux, error) {
-	if cfg.Store == nil {
-		return nil, errors.New("admin: store must not be nil")
-	}
-	if cfg.StatsStore == nil {
-		return nil, errors.New("admin: stats store must not be nil")
-	}
-	if cfg.ValidateConfig == nil {
-		cfg.ValidateConfig = func(context.Context, string) error { return nil }
-	}
-	if cfg.IsRunLocked == nil {
-		cfg.IsRunLocked = func() bool { return false }
-	}
-	if cfg.StaticHashName == nil {
-		cfg.StaticHashName = web.StaticHashName
-	}
-
-	a := &api{
-		store:          cfg.Store,
-		validateConfig: cfg.ValidateConfig,
-		isRunLocked:    cfg.IsRunLocked,
-		statsStore:     cfg.StatsStore,
-	}
-	u := &ui{
-		api:            a,
-		staticHashName: cfg.StaticHashName,
-	}
-
-	mux := http.NewServeMux()
-
-	mux.HandleFunc("GET /{$}", u.handleStats)
-	mux.HandleFunc("GET /stats", u.handleStats)
-	mux.HandleFunc("GET /config", u.handleConfiguration)
-	mux.HandleFunc("POST /config", u.handleSaveAll)
-	mux.HandleFunc("POST /config/config", u.handleSaveConfig)
-	mux.HandleFunc("POST /config/error-template", u.handleSaveErrorTemplate)
-
-	mux.HandleFunc("GET /api/config", a.handleGetConfig)
-	mux.HandleFunc("PUT /api/config", a.handlePutConfig)
-	mux.HandleFunc("GET /api/state", a.handleGetState)
-	mux.HandleFunc("PUT /api/state", a.handlePutState)
-	mux.HandleFunc("GET /api/error-template", a.handleGetErrorTemplate)
-	mux.HandleFunc("PUT /api/error-template", a.handlePutErrorTemplate)
-	mux.HandleFunc("GET /api/stats", a.handleGetStats)
-	mux.HandleFunc("GET /api/stats/run", a.handleGetStatsRun)
-
-	dbg := web.Debugger(mux)
-	dbg.Link("/api/config", "Config")
-	dbg.Link("/api/state", "State")
-	dbg.Link("/api/error-template", "Error template")
-	dbg.Link("/api/stats", "Stats")
-	dbg.Link("/api/stats/run", "Stats run")
-
-	return mux, nil
-}
-
-//go:embed static/*
-var staticFS embed.FS
-
-// Run starts the tgfeed admin HTTP server.
+// Run starts the tgfeed admin HTTP server serving Plug RPC, JSON routes, and schema docs.
 func Run(ctx context.Context, cfg Config) error {
-	mux, err := Handler(cfg)
+	mux, plugSrv, upgrade, err := newMux(cfg)
 	if err != nil {
 		return err
 	}
 
-	csp := web.NewCSPMux()
-	csp.Handle("/", web.CSP{
-		DefaultSrc:           []string{web.CSPSelf},
-		ScriptSrc:            []string{web.CSPSelf},
-		FrameAncestors:       []string{web.CSPNone},
-		FormAction:           []string{web.CSPSelf},
-		BaseURI:              []string{web.CSPSelf},
-		ObjectSrc:            []string{web.CSPSelf},
-		BlockAllMixedContent: true,
-		// Needed to allow inline CSS for CodeMirror editor.
-		StyleSrc: []string{web.CSPSelf, web.CSPUnsafeInline},
-	})
-
-	srv := &web.Server{
-		Mux:           mux,
-		Addr:          cfg.Addr,
-		CSP:           csp,
-		Debuggable:    true,
-		NotifySystemd: true,
-		StaticFS:      staticFS,
-	}
-
-	ctx, cancel := context.WithCancel(ctx)
+	srvCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	if idleTracker := newTracker(cancel); idleTracker != nil {
-		go idleTracker.run(ctx)
-		srv.Middleware = append(srv.Middleware, idleTracker.handler)
+	var middleware []web.Middleware
+	if tracker := newTracker(cancel, upgrade.IsActive); tracker != nil {
+		middleware = append(middleware, tracker.handler)
+		go tracker.run(srvCtx)
 	}
 
-	return srv.ListenAndServe(ctx)
+	srv := &web.Server{
+		Addr:          cfg.Addr,
+		Mux:           mux,
+		StaticFS:      plughttp.StaticFS(),
+		Middleware:    middleware,
+		NotifySystemd: true,
+	}
+
+	err = srv.ListenAndServe(srvCtx)
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer shutdownCancel()
+	_ = upgrade.Shutdown(shutdownCtx)
+	_ = plugSrv.Shutdown(shutdownCtx)
+
+	return err
 }
 
-type api struct {
+// Handler builds the admin HTTP handler without starting a listener.
+func Handler(cfg Config) (http.Handler, error) {
+	mux, _, _, err := newMux(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return mux, nil
+}
+
+func newMux(cfg Config) (*http.ServeMux, *plug.Server, *plugupgrade.Server, error) {
+	if cfg.Store == nil {
+		return nil, nil, nil, errors.New("admin requires a state store")
+	}
+	if cfg.StatsStore == nil {
+		return nil, nil, nil, errors.New("admin requires a stats store")
+	}
+	if cfg.ValidateConfig == nil {
+		return nil, nil, nil, errors.New("admin requires a config validator")
+	}
+	if cfg.IsRunLocked == nil {
+		cfg.IsRunLocked = func() bool { return false }
+	}
+
+	svc := &service{
+		store:          cfg.Store,
+		statsStore:     cfg.StatsStore,
+		validateConfig: cfg.ValidateConfig,
+		isRunLocked:    cfg.IsRunLocked,
+		lockRun:        cfg.LockRun,
+	}
+
+	plugSrv, err := plug.NewServer(&tgfeed.Schema, plug.ServerOptions{
+		Limits: plug.Limits{
+			MaxFrameSize: maxAdminBodyBytes,
+		},
+	})
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("create plug server: %w", err)
+	}
+	if err := tgfeed.RegisterHandlers(plugSrv, tgfeed.Handlers{
+		GetConfig:        svc.getConfig,
+		SetConfig:        svc.setConfig,
+		GetErrorTemplate: svc.getErrorTemplate,
+		SetErrorTemplate: svc.setErrorTemplate,
+		GetState:         svc.getState,
+		SetState:         svc.setState,
+		ReenableFeed:     svc.reenableFeed,
+		ListRuns:         svc.listRuns,
+		GetRun:           svc.getRun,
+	}); err != nil {
+		return nil, nil, nil, fmt.Errorf("register plug handlers: %w", err)
+	}
+
+	apiHandler, err := plughttp.New(plugSrv, tgfeed.HTTPRoutes(plugSrv), plughttp.Options{
+		MaxBodyBytes: maxAdminBodyBytes,
+	})
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("create plug HTTP handler: %w", err)
+	}
+	upgrade, err := plugupgrade.NewServer(plugSrv, plugupgrade.Options{})
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("create plug upgrade server: %w", err)
+	}
+	browser, err := plughttp.NewBrowser(&tgfeed.Schema)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("create plug schema browser: %w", err)
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("/plug", upgrade)
+	mux.Handle("/api/", apiHandler)
+	mux.Handle("/", browser)
+	return mux, plugSrv, upgrade, nil
+}
+
+type service struct {
+	writeMu        sync.Mutex
 	store          *state.Store
+	statsStore     *stats.Store
 	validateConfig func(context.Context, string) error
 	isRunLocked    func() bool
-	statsStore     *stats.Store
+	lockRun        func() (func() error, error)
 }
 
-func (a *api) handleGetConfig(w http.ResponseWriter, r *http.Request) {
-	config, err := a.store.LoadConfig(r.Context())
-	if err != nil {
-		web.RespondJSONError(w, r, fmt.Errorf("failed to read config: %v", err))
-		return
-	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Write([]byte(config))
-}
+func (s *service) withWriteLock(target string, fn func() error) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
 
-func (a *api) handlePutConfig(w http.ResponseWriter, r *http.Request) {
-	content, ok := readBody(w, r)
-	if !ok {
-		return
-	}
-	if err := a.saveConfig(r.Context(), string(content)); err != nil {
-		if errors.Is(err, errInvalidConfig) {
-			err = fmt.Errorf("%w: %v", web.ErrBadRequest, err)
+	if s.lockRun != nil {
+		release, err := s.lockRun()
+		if err != nil {
+			if errors.Is(err, filelock.ErrLocked) {
+				return &tgfeed.Conflict{
+					Message: fmt.Sprintf("cannot modify %s: run is in progress", target),
+				}
+			}
+			return fmt.Errorf("acquire run lock: %w", err)
 		}
-		web.RespondJSONError(w, r, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (a *api) handleGetState(w http.ResponseWriter, r *http.Request) {
-	stateMap, err := a.store.LoadState(r.Context())
-	if err != nil {
-		web.RespondJSONError(w, r, fmt.Errorf("failed to read state: %v", err))
-		return
-	}
-	content, err := state.MarshalStateMap(stateMap)
-	if err != nil {
-		web.RespondJSONError(w, r, fmt.Errorf("failed to encode state: %v", err))
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Write(content)
-}
-
-func (a *api) handlePutState(w http.ResponseWriter, r *http.Request) {
-	if a.isRunLocked() {
-		web.RespondJSONError(w, r, fmt.Errorf("%w: cannot modify state: run is in progress", errConflict))
-		return
-	}
-	content, ok := readBody(w, r)
-	if !ok {
-		return
-	}
-	if err := validateState(content); err != nil {
-		web.RespondJSONError(w, r, err)
-		return
-	}
-	if err := a.store.SaveStateJSON(r.Context(), content); err != nil {
-		web.RespondJSONError(w, r, fmt.Errorf("failed to write state: %v", err))
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func (a *api) handleGetErrorTemplate(w http.ResponseWriter, r *http.Request) {
-	errorTemplate, err := a.store.LoadErrorTemplate(r.Context())
-	if err != nil {
-		web.RespondJSONError(w, r, fmt.Errorf("failed to read error template: %v", err))
-		return
-	}
-	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	w.Write([]byte(errorTemplate))
-}
-
-func (a *api) handlePutErrorTemplate(w http.ResponseWriter, r *http.Request) {
-	content, ok := readBody(w, r)
-	if !ok {
-		return
-	}
-	if err := a.saveErrorTemplate(r.Context(), string(content)); err != nil {
-		web.RespondJSONError(w, r, err)
-		return
-	}
-	w.WriteHeader(http.StatusNoContent)
-}
-
-func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
-	content, err := io.ReadAll(r.Body)
-	if err != nil {
-		web.RespondJSONError(w, r, fmt.Errorf("%w: failed to read request body", web.ErrBadRequest))
-		return nil, false
-	}
-	return content, true
-}
-
-func (a *api) saveConfig(ctx context.Context, content string) error {
-	if a.isRunLocked() {
-		return fmt.Errorf("%w: cannot modify config: run is in progress", errConflict)
-	}
-	if err := a.validateConfig(ctx, content); err != nil {
-		return fmt.Errorf("%w: %v", errInvalidConfig, err)
-	}
-	if err := a.store.SaveConfig(ctx, content); err != nil {
-		return fmt.Errorf("failed to write config: %v", err)
-	}
-	return nil
-}
-
-func (a *api) saveErrorTemplate(ctx context.Context, content string) error {
-	if a.isRunLocked() {
-		return fmt.Errorf("%w: cannot modify error template: run is in progress", errConflict)
-	}
-	if err := a.store.SaveErrorTemplate(ctx, content); err != nil {
-		return fmt.Errorf("failed to write error template: %v", err)
-	}
-	return nil
-}
-
-func validateState(content []byte) error {
-	stateMap, err := state.UnmarshalStateMap(content)
-	if err != nil {
-		return fmt.Errorf("%w: invalid JSON: %v", web.ErrBadRequest, err)
-	}
-	for key, value := range stateMap {
-		if value == nil {
-			return fmt.Errorf("%w: invalid JSON: state entry %q must be an object", web.ErrBadRequest, key)
+		if release != nil {
+			defer release()
+		}
+	} else if s.isRunLocked() {
+		return &tgfeed.Conflict{
+			Message: fmt.Sprintf("cannot modify %s: run is in progress", target),
 		}
 	}
-	return nil
+	return fn()
 }
 
-func (a *api) handleGetStats(w http.ResponseWriter, r *http.Request) {
-	limit, err := queryInt(r, "limit", 100)
-	if err != nil {
-		web.RespondJSONError(w, r, err)
-		return
-	}
-	beforeStartedAt, err := queryInt64(r, "before_started_at", false)
-	if err != nil {
-		web.RespondJSONError(w, r, err)
-		return
-	}
-	includeDetails, err := queryBool(r, "include_details", true)
-	if err != nil {
-		web.RespondJSONError(w, r, err)
-		return
-	}
-
-	var (
-		response any
-		count    int
-	)
-	if includeDetails {
-		var runs []json.RawMessage
-		runs, err = a.statsStore.ListRuns(r.Context(), limit, beforeStartedAt)
-		response, count = runs, len(runs)
-	} else {
-		var runs []stats.RunSummary
-		runs, err = a.statsStore.ListRunSummaries(r.Context(), limit, beforeStartedAt)
-		response, count = runs, len(runs)
-	}
-	if errors.Is(err, fs.ErrNotExist) || (err == nil && count == 0) {
-		http.Error(w, "No stats available.", http.StatusNotFound)
-		return
-	}
-	if err != nil {
-		web.RespondJSONError(w, r, fmt.Errorf("reading stats from SQLite: %w", err))
-		return
-	}
-
-	body, err := json.Marshal(response)
-	if err != nil {
-		web.RespondJSONError(w, r, fmt.Errorf("encoding stats response: %w", err))
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Write(body)
+func (s *service) getConfig(ctx context.Context) (string, error) {
+	return s.store.LoadConfig(ctx)
 }
 
-func (a *api) handleGetStatsRun(w http.ResponseWriter, r *http.Request) {
-	startedAt, err := queryInt64(r, "started_at_unix", true)
-	if err != nil {
-		web.RespondJSONError(w, r, err)
-		return
-	}
-
-	response, err := a.statsStore.RunJSON(r.Context(), *startedAt)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, fs.ErrNotExist) {
-			http.Error(w, "No stats available.", http.StatusNotFound)
-			return
+func (s *service) setConfig(ctx context.Context, req tgfeed.SetConfigRequest) error {
+	return s.withWriteLock("config", func() error {
+		if err := s.validateConfig(ctx, req.Content); err != nil {
+			return &tgfeed.InvalidInput{Message: fmt.Sprintf("invalid config: %v", err)}
 		}
-		web.RespondJSONError(w, r, fmt.Errorf("reading stats run from SQLite: %w", err))
-		return
-	}
-
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Write(response)
-}
-
-func queryInt(r *http.Request, key string, fallback int) (int, error) {
-	value := r.URL.Query().Get(key)
-	if value == "" {
-		return fallback, nil
-	}
-	result, err := strconv.Atoi(value)
-	if err != nil {
-		return 0, fmt.Errorf("%w: invalid %q query parameter", web.ErrBadRequest, key)
-	}
-	if result <= 0 {
-		return 0, fmt.Errorf("%w: %q query parameter must be greater than zero", web.ErrBadRequest, key)
-	}
-	return result, nil
-}
-
-func queryInt64(r *http.Request, key string, required bool) (*int64, error) {
-	value := r.URL.Query().Get(key)
-	if value == "" {
-		if required {
-			return nil, fmt.Errorf("%w: missing %q query parameter", web.ErrBadRequest, key)
+		if err := s.store.SaveConfig(ctx, req.Content); err != nil {
+			return fmt.Errorf("write config: %w", err)
 		}
-		return nil, nil
-	}
-	result, err := strconv.ParseInt(value, 10, 64)
-	if err != nil {
-		return nil, fmt.Errorf("%w: invalid %q query parameter", web.ErrBadRequest, key)
-	}
-	return &result, nil
+		return nil
+	})
 }
 
-func queryBool(r *http.Request, key string, fallback bool) (bool, error) {
-	value := r.URL.Query().Get(key)
-	if value == "" {
-		return fallback, nil
-	}
-	result, err := strconv.ParseBool(value)
+func (s *service) getErrorTemplate(ctx context.Context) (string, error) {
+	return s.store.LoadErrorTemplate(ctx)
+}
+
+func (s *service) setErrorTemplate(ctx context.Context, req tgfeed.SetErrorTemplateRequest) error {
+	return s.withWriteLock("error template", func() error {
+		if err := s.store.SaveErrorTemplate(ctx, req.Content); err != nil {
+			return fmt.Errorf("write error template: %w", err)
+		}
+		return nil
+	})
+}
+
+func (s *service) getState(ctx context.Context) (map[string]tgfeed.FeedState, error) {
+	st, err := s.store.LoadState(ctx)
 	if err != nil {
-		return false, fmt.Errorf("%w: invalid %q query parameter", web.ErrBadRequest, key)
+		return nil, err
 	}
-	return result, nil
+	out := make(map[string]tgfeed.FeedState, len(st))
+	for url, f := range st {
+		if f == nil {
+			out[url] = tgfeed.FeedState{}
+			continue
+		}
+		out[url] = toRPCFeedState(f)
+	}
+	return out, nil
+}
+
+func (s *service) setState(ctx context.Context, req tgfeed.SetStateRequest) error {
+	return s.withWriteLock("state", func() error {
+		st := make(map[string]*state.Feed, len(req.State))
+		for url, f := range req.State {
+			st[url] = fromRPCFeedState(f)
+		}
+		if err := s.store.SaveState(ctx, st); err != nil {
+			return fmt.Errorf("write state: %w", err)
+		}
+		return nil
+	})
+}
+
+func (s *service) reenableFeed(ctx context.Context, req tgfeed.ReenableFeedRequest) error {
+	if req.URL == "" {
+		return &tgfeed.InvalidInput{Message: "feed URL is required"}
+	}
+	return s.withWriteLock("state", func() error {
+		st, err := s.store.LoadState(ctx)
+		if err != nil {
+			return err
+		}
+		feedState, ok := st[req.URL]
+		if !ok || feedState == nil {
+			return &tgfeed.NotFound{Message: fmt.Sprintf("feed %q not found in state", req.URL)}
+		}
+		feedState.Reenable()
+		if err := s.store.SaveState(ctx, st); err != nil {
+			return fmt.Errorf("write state: %w", err)
+		}
+		return nil
+	})
+}
+
+func (s *service) listRuns(ctx context.Context, req tgfeed.ListRunsRequest) ([]tgfeed.RunSummary, error) {
+	limit := defaultRunsLimit
+	if v, ok := req.Limit.Value(); ok {
+		if v == 0 {
+			return nil, &tgfeed.InvalidInput{Message: "limit must be positive"}
+		}
+		limit = int(min(v, maxRunsLimit))
+	}
+	var before *int64
+	if v, ok := req.BeforeStartedAt.Value(); ok {
+		before = &v
+	}
+
+	summaries, err := s.statsStore.ListRunSummaries(ctx, limit, before)
+	if errors.Is(err, fs.ErrNotExist) {
+		return []tgfeed.RunSummary{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out := make([]tgfeed.RunSummary, len(summaries))
+	for i, rs := range summaries {
+		out[i] = toRPCRunSummary(rs)
+	}
+	return out, nil
+}
+
+func (s *service) getRun(ctx context.Context, req tgfeed.GetRunRequest) (tgfeed.Run, error) {
+	if req.StartedAtUnix <= 0 {
+		return tgfeed.Run{}, &tgfeed.InvalidInput{Message: "startedAtUnix must be positive"}
+	}
+	run, err := s.statsStore.RunByStartedAt(ctx, req.StartedAtUnix)
+	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, fs.ErrNotExist) {
+		return tgfeed.Run{}, &tgfeed.NotFound{Message: fmt.Sprintf("run %d not found", req.StartedAtUnix)}
+	}
+	if err != nil {
+		return tgfeed.Run{}, err
+	}
+	return toRPCRun(req.StartedAtUnix, run), nil
+}
+
+func toRPCFeedState(f *state.Feed) tgfeed.FeedState {
+	return tgfeed.FeedState{
+		Disabled:              f.Disabled,
+		DisabledNotifyPending: f.DisabledNotifyPending,
+		LastUpdated:           f.LastUpdated,
+		LastModified:          f.LastModified,
+		Etag:                  f.ETag,
+		ErrorCount:            int64(f.ErrorCount),
+		LastError:             f.LastError,
+		SeenItems:             maps.Clone(f.SeenItems),
+		PendingItems:          maps.Clone(f.PendingItems),
+		FetchCount:            f.FetchCount,
+		FetchFailCount:        f.FetchFailCount,
+	}
+}
+
+func fromRPCFeedState(f tgfeed.FeedState) *state.Feed {
+	return &state.Feed{
+		Disabled:              f.Disabled,
+		DisabledNotifyPending: f.DisabledNotifyPending,
+		LastUpdated:           f.LastUpdated,
+		LastModified:          f.LastModified,
+		ETag:                  f.Etag,
+		ErrorCount:            int(f.ErrorCount),
+		LastError:             f.LastError,
+		SeenItems:             maps.Clone(f.SeenItems),
+		PendingItems:          maps.Clone(f.PendingItems),
+		FetchCount:            f.FetchCount,
+		FetchFailCount:        f.FetchFailCount,
+	}
+}
+
+func toRPCPercentileStats(p stats.PercentileStats) tgfeed.PercentileStats {
+	return tgfeed.PercentileStats{P50: p.P50, P90: p.P90, P99: p.P99, Max: p.Max}
+}
+
+func toRPCDurationStats(d stats.DurationStats) tgfeed.DurationStats {
+	return tgfeed.DurationStats{
+		Count:        int64(d.Count),
+		TotalMs:      d.TotalMS,
+		AvgMs:        d.AvgMS,
+		PercentileMs: toRPCPercentileStats(d.PercentileMS),
+	}
+}
+
+func toRPCFeedStats(items []stats.FeedStats) []tgfeed.FeedStats {
+	out := make([]tgfeed.FeedStats, len(items))
+	for i, fs := range items {
+		out[i] = tgfeed.FeedStats{
+			URL:             fs.URL,
+			FetchDurationMs: fs.FetchDuration.Milliseconds(),
+			Failures:        int64(fs.Failures),
+			ItemsEnqueued:   int64(fs.ItemsEnqueued),
+			Retries:         int64(fs.Retries),
+			LastStatusClass: int64(fs.LastStatusClass),
+		}
+	}
+	return out
+}
+
+func toRPCRunSummary(rs stats.RunSummary) tgfeed.RunSummary {
+	return tgfeed.RunSummary{
+		StartedAtUnix:     rs.StartedAtUnix,
+		StartTime:         rs.StartTime,
+		DurationMs:        rs.Duration.Milliseconds(),
+		TotalFeeds:        int64(rs.TotalFeeds),
+		SuccessFeeds:      int64(rs.SuccessFeeds),
+		FailedFeeds:       int64(rs.FailedFeeds),
+		NotModifiedFeeds:  int64(rs.NotModifiedFeeds),
+		MessagesAttempted: int64(rs.MessagesAttempted),
+		MessagesSent:      int64(rs.MessagesSent),
+		MessagesFailed:    int64(rs.MessagesFailed),
+		FetchRetriesTotal: int64(rs.FetchRetriesTotal),
+		FeedsRetriedCount: int64(rs.FeedsRetriedCount),
+		FetchLatencyMs:    toRPCPercentileStats(rs.FetchLatencyMS),
+		MemoryUsage:       rs.MemoryUsage,
+	}
+}
+
+func toRPCRun(startedAtUnix int64, r *stats.Run) tgfeed.Run {
+	return tgfeed.Run{
+		StartedAtUnix:    startedAtUnix,
+		StartTime:        r.StartTime,
+		DurationMs:       r.Duration.Milliseconds(),
+		TotalFeeds:       int64(r.TotalFeeds),
+		SuccessFeeds:     int64(r.SuccessFeeds),
+		FailedFeeds:      int64(r.FailedFeeds),
+		NotModifiedFeeds: int64(r.NotModifiedFeeds),
+		TotalItemsParsed: int64(r.TotalItemsParsed),
+		TotalFetchTimeMs: r.TotalFetchTime.Milliseconds(),
+		AvgFetchTimeMs:   r.AvgFetchTime.Milliseconds(),
+		FetchLatencyMs:   toRPCPercentileStats(r.FetchLatencyMS),
+		SendLatencyMs:    toRPCPercentileStats(r.SendLatencyMS),
+		RequestTiming: tgfeed.RequestTimingStats{
+			Dns:              toRPCDurationStats(r.RequestTiming.DNS),
+			TCPConnect:       toRPCDurationStats(r.RequestTiming.TCPConnect),
+			TlsHandshake:     toRPCDurationStats(r.RequestTiming.TLSHandshake),
+			RequestWrite:     toRPCDurationStats(r.RequestTiming.RequestWrite),
+			ResponseWait:     toRPCDurationStats(r.RequestTiming.ResponseWait),
+			TimeToFirstByte:  toRPCDurationStats(r.RequestTiming.TimeToFirstByte),
+			ResponseBodyRead: toRPCDurationStats(r.RequestTiming.ResponseBodyRead),
+			Total:            toRPCDurationStats(r.RequestTiming.Total),
+		},
+		Http2xxCount:             int64(r.HTTP2xxCount),
+		Http3xxCount:             int64(r.HTTP3xxCount),
+		Http4xxCount:             int64(r.HTTP4xxCount),
+		Http5xxCount:             int64(r.HTTP5xxCount),
+		TimeoutCount:             int64(r.TimeoutCount),
+		NetworkErrorCount:        int64(r.NetworkErrorCount),
+		ParseErrorCount:          int64(r.ParseErrorCount),
+		ItemsSeenTotal:           int64(r.ItemsSeenTotal),
+		ItemsKeptTotal:           int64(r.ItemsKeptTotal),
+		ItemsDedupedTotal:        int64(r.ItemsDedupedTotal),
+		ItemsSkippedOldTotal:     int64(r.ItemsSkippedOldTotal),
+		ItemsFilteredTotal:       int64(r.ItemsFilteredTotal),
+		ItemsEnqueuedTotal:       int64(r.ItemsEnqueuedTotal),
+		MessagesAttempted:        int64(r.MessagesAttempted),
+		MessagesSent:             int64(r.MessagesSent),
+		MessagesFailed:           int64(r.MessagesFailed),
+		MessagesFormattingFailed: int64(r.MessagesFormattingFailed),
+		FetchRetriesTotal:        int64(r.FetchRetriesTotal),
+		FeedsRetriedCount:        int64(r.FeedsRetriedCount),
+		BackoffSleepTotalMs:      r.BackoffSleepTotal.Milliseconds(),
+		SpecialRateLimitRetries:  int64(r.SpecialRateLimitRetries),
+		SeenItemsEntriesTotal:    int64(r.SeenItemsEntriesTotal),
+		SeenItemsPrunedTotal:     int64(r.SeenItemsPrunedTotal),
+		StateBytesWritten:        int64(r.StateBytesWritten),
+		TopSlowestFeeds:          toRPCFeedStats(r.TopSlowestFeeds),
+		TopErrorFeeds:            toRPCFeedStats(r.TopErrorFeeds),
+		TopNewItemFeeds:          toRPCFeedStats(r.TopNewItemFeeds),
+		MemoryUsage:              r.MemoryUsage,
+	}
 }

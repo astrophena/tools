@@ -30,6 +30,8 @@ func makeDict(t *testing.T, kvs ...any) *starlark.Dict {
 }
 
 func TestTo(t *testing.T) {
+	prefix := []any{"a", nil}
+	prefix[1] = prefix[:1]
 	cases := map[string]struct {
 		in   any
 		want starlark.Value
@@ -83,20 +85,31 @@ func TestTo(t *testing.T) {
 			struct {
 				StarlarkTag customString `starlark:"a" json:"aa"`
 				JSONTag     customBool   `json:"b,omitempty"`
+				OmitEmpty   string       `json:",omitempty"`
+				Skipped     string       `json:"-"`
 				Plain       int
 			}{
 				StarlarkTag: "foo",
 				JSONTag:     true,
+				OmitEmpty:   "keep",
+				Skipped:     "secret",
 				Plain:       1,
 			},
 			makeDict(t,
 				"a", starlark.String("foo"),
 				"b", starlark.True,
+				"OmitEmpty", starlark.String("keep"),
 				"Plain", starlark.MakeInt(1),
 			),
 		},
-		"pointer":     {new(42), starlark.MakeInt(42)},
-		"nil_pointer": {(*int)(nil), starlark.None},
+		"slice_with_own_prefix": {
+			prefix,
+			starlark.NewList([]starlark.Value{starlark.String("a"), starlark.NewList([]starlark.Value{starlark.String("a")})}),
+		},
+		"nil_starlark_list": {(*starlark.List)(nil), starlark.None},
+		"starlark_value":    {starlark.MakeInt(7), starlark.MakeInt(7)},
+		"pointer":           {new(42), starlark.MakeInt(42)},
+		"nil_pointer":       {(*int)(nil), starlark.None},
 	}
 
 	for name, tc := range cases {
@@ -122,5 +135,18 @@ func TestTo(t *testing.T) {
 				t.Errorf("To(%v) = %v (%T), want %v (%T)", tc.in, got, got, tc.want, tc.want)
 			}
 		})
+	}
+
+	cycle := make([]any, 1)
+	cycle[0] = cycle
+	if _, err := To(cycle); err == nil {
+		t.Fatal("To(cyclic slice) succeeded, want error")
+	}
+
+	type node struct{ Next *node }
+	n := &node{}
+	n.Next = n
+	if _, err := To(n); err == nil {
+		t.Fatal("To(cyclic) succeeded, want error")
 	}
 }

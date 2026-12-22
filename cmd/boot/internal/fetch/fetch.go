@@ -14,15 +14,23 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	boot "go.astrophena.name/tools/cmd/boot/internal"
 
 	"go.starlark.net/starlark"
 	"go.starlark.net/starlarkstruct"
 )
+
+const modeMask = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+
+var downloadClient = &http.Client{
+	Timeout: 5 * time.Minute,
+}
 
 // Module returns the Starlark fetch module.
 func Module(rt *boot.Runtime) *starlarkstruct.Module {
@@ -43,22 +51,27 @@ type module struct {
 
 func (m *module) file(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	var (
-		url      string
+		rawURL   string
 		path     string
 		mode     = 0o644
 		checksum string
 	)
 	if err := starlark.UnpackArgs(
 		b.Name(), args, kwargs,
-		"url", &url,
+		"url", &rawURL,
 		"path", &path,
 		"mode?", &mode,
 		"checksum?", &checksum,
 	); err != nil {
 		return nil, err
 	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("%s: invalid url %q", b.Name(), rawURL)
+	}
+	rawURL = u.String()
 	abs := m.rt.ResolveTarget(path)
-	checksum, err := normalizeChecksum(checksum)
+	checksum, err = normalizeChecksum(checksum)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", b.Name(), err)
 	}
@@ -69,7 +82,7 @@ func (m *module) file(thread *starlark.Thread, b *starlark.Builtin, args starlar
 
 	boot.AddAction(thread, boot.Action{
 		Title:   "fetch " + filepath.Base(abs),
-		Summary: fmt.Sprintf("fetch %s to %s", url, abs),
+		Summary: fmt.Sprintf("fetch %s to %s", rawURL, abs),
 		Apply: func(ctx context.Context, dryRun bool) (boot.Result, error) {
 			ok, err := fileMatches(abs, checksum, targetMode)
 			if err != nil {
@@ -81,7 +94,7 @@ func (m *module) file(thread *starlark.Thread, b *starlark.Builtin, args starlar
 			if dryRun {
 				return boot.ResultChange, nil
 			}
-			if err := download(ctx, url, abs, checksum, targetMode); err != nil {
+			if err := download(ctx, rawURL, abs, checksum, targetMode); err != nil {
 				return "", err
 			}
 			return boot.ResultChange, nil
@@ -91,10 +104,11 @@ func (m *module) file(thread *starlark.Thread, b *starlark.Builtin, args starlar
 }
 
 func normalizeChecksum(checksum string) (string, error) {
-	checksum = strings.TrimPrefix(strings.TrimSpace(checksum), "sha256:")
+	checksum = strings.TrimSpace(checksum)
 	if checksum == "" {
 		return "", nil
 	}
+	checksum = strings.TrimPrefix(checksum, "sha256:")
 	if len(checksum) != sha256.Size*2 {
 		return "", errors.New("checksum must be a SHA-256 hex digest")
 	}
@@ -112,7 +126,10 @@ func fileMatches(path, checksum string, mode os.FileMode) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if info.Mode().Perm() != mode.Perm() {
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("%s exists and is not a regular file", path)
+	}
+	if info.Mode()&modeMask != mode {
 		return false, nil
 	}
 	if checksum == "" {
@@ -128,12 +145,12 @@ func fileMatches(path, checksum string, mode os.FileMode) (bool, error) {
 	return got == checksum, nil
 }
 
-func download(ctx context.Context, url, path, checksum string, mode os.FileMode) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+func download(ctx context.Context, rawURL, path, checksum string, mode os.FileMode) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := downloadClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -161,15 +178,16 @@ func download(ctx context.Context, url, path, checksum string, mode os.FileMode)
 		tmp.Close()
 		return err
 	}
+	if checksum != "" && hex.EncodeToString(h.Sum(nil)) != checksum {
+		tmp.Close()
+		return fmt.Errorf("checksum mismatch for %s", path)
+	}
 	if err := tmp.Chmod(mode); err != nil {
 		tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
 		return err
-	}
-	if checksum != "" && hex.EncodeToString(h.Sum(nil)) != checksum {
-		return fmt.Errorf("checksum mismatch for %s", path)
 	}
 	return os.Rename(tmpPath, path)
 }

@@ -40,7 +40,7 @@ func TestHandler(t *testing.T) {
 		tok = os.Getenv("GITHUB_TOKEN")
 	}
 
-	h := Handler(tok, nil, rec.Client())
+	h := Handler(tok, nil, rec.Client(), false)
 
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest(http.MethodGet, "/", nil)

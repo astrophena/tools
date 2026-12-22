@@ -13,8 +13,10 @@ import (
 	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -48,13 +50,7 @@ var (
 func TestFetcherMain(t *testing.T) {
 	t.Parallel()
 
-	clitest.Run(t, func(t *testing.T) *fetcher {
-		return newTestFetcher(t, newDefaultTestEnv(t, map[string]http.HandlerFunc{
-			atomFeedRoute: func(w http.ResponseWriter, r *http.Request) {
-				w.Write(atomFeed)
-			},
-		}))
-	}, map[string]clitest.Case[*fetcher]{
+	cases := map[string]clitest.Case[*fetcher]{
 		"returns_an_error_without_flags": {
 			Args:    []string{},
 			WantErr: cli.ErrInvalidArgs,
@@ -90,7 +86,30 @@ func TestFetcherMain(t *testing.T) {
 			Args:    []string{"reenable", "https://example.com/non-existent.xml"},
 			WantErr: errNoFeed,
 		},
-	})
+		"edit_with_blank_editor": {
+			Args:    []string{"edit"},
+			Env:     map[string]string{"EDITOR": " \t "},
+			WantErr: errNoEditor,
+		},
+	}
+	if runtime.GOOS != "windows" {
+		editor := filepath.Join(t.TempDir(), "editor with spaces")
+		if err := os.WriteFile(editor, []byte(`#!/bin/sh
+test -f "$1"
+`), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cases["edit_with_spaces_in_editor_path"] = clitest.Case[*fetcher]{
+			Args: []string{"edit"}, Env: map[string]string{"EDITOR": editor},
+		}
+	}
+	clitest.Run(t, func(t *testing.T) *fetcher {
+		return newTestFetcher(t, newDefaultTestEnv(t, map[string]http.HandlerFunc{
+			atomFeedRoute: func(w http.ResponseWriter, r *http.Request) {
+				w.Write(atomFeed)
+			},
+		}))
+	}, cases)
 }
 
 func TestRemoteClientDoesNotCreateStateDir(t *testing.T) {
@@ -98,13 +117,16 @@ func TestRemoteClientDoesNotCreateStateDir(t *testing.T) {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/config", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`feed(url="https://example.com/feed.xml")`))
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`"feed(url=\"https://example.com/feed.xml\")"`))
 	})
 	mux.HandleFunc("/api/state", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{}`))
 	})
 	mux.HandleFunc("/api/error-template", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("test"))
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`"test"`))
 	})
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
@@ -179,13 +201,15 @@ func newDefaultTestEnv(t *testing.T, overrides map[string]http.HandlerFunc) *tes
 
 func newTestFetcher(t *testing.T, env *testEnv) *fetcher {
 	t.Helper()
+	client := testutil.MockHTTPClient(env.mux)
 	f := &fetcher{
-		httpc:    testutil.MockHTTPClient(env.mux),
-		logf:     t.Logf,
-		ghToken:  "superdupersecret",
-		stateDir: env.stateDir,
-		tgToken:  tgToken,
-		chatID:   "test",
+		httpc:          client,
+		feedHTTPClient: client,
+		logf:           t.Logf,
+		ghToken:        "superdupersecret",
+		stateDir:       env.stateDir,
+		tgToken:        tgToken,
+		chatID:         "test",
 	}
 	f.init.Do(func() { f.doInit(t.Context()) })
 	return f
@@ -305,4 +329,37 @@ func toJSON(t *testing.T, val any) []byte {
 		t.Fatal(err)
 	}
 	return b
+}
+
+func TestFeedAndAPIProxyPolicy(t *testing.T) {
+	// Supply a local proxy as the default transport would for HTTP_PROXY.
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Host != "api.example.test" {
+			t.Errorf("unexpected proxy request: %s", r.URL)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer proxy.Close()
+	u, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := http.DefaultTransport
+	transport := orig.(*http.Transport).Clone()
+	transport.Proxy = http.ProxyURL(u)
+	http.DefaultTransport = transport
+	defer func() { http.DefaultTransport = orig; transport.CloseIdleConnections() }()
+	f := new(fetcher)
+	f.doInit(t.Context())
+	if f.feedHTTPClient.Transport.(*http.Transport).Proxy != nil {
+		t.Fatal("configured feeds would inherit the proxy")
+	}
+	res, err := f.httpc.Get("http://api.example.test/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusNoContent {
+		t.Fatalf("API via proxy: %s", res.Status)
+	}
 }

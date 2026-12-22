@@ -8,10 +8,12 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.astrophena.name/base/cli"
@@ -34,7 +36,8 @@ var errNoHost = errors.New("HOST environment variable is not set")
 func main() { service.Run(new(server)) }
 
 type server struct {
-	init syncx.Lazy[error]
+	init     syncx.Lazy[error]
+	inFlight atomic.Int64
 
 	bot      *bot.Bot
 	gistc    *gist.Client
@@ -65,6 +68,8 @@ func (s *server) AdminEndpoint(ctx context.Context) (*service.EndpointConfig, er
 	return s.endpointConfig(ctx, true)
 }
 
+func (s *server) IsActive() bool { return s.inFlight.Load() > 0 }
+
 func (s *server) endpointConfig(ctx context.Context, admin bool) (*service.EndpointConfig, error) {
 	if err := s.init.Get(func() error {
 		return s.doInit(ctx)
@@ -76,8 +81,9 @@ func (s *server) endpointConfig(ctx context.Context, admin bool) (*service.Endpo
 		mux = s.adminMux
 	}
 	return &service.EndpointConfig{
-		Mux:      mux,
-		StaticFS: staticFS,
+		Mux:        mux,
+		StaticFS:   staticFS,
+		Debuggable: admin,
 	}, nil
 }
 
@@ -88,7 +94,7 @@ func (s *server) Shutdown(context.Context) error {
 	return s.store.Close()
 }
 
-func (s *server) doInit(ctx context.Context) error {
+func (s *server) doInit(ctx context.Context) (retErr error) {
 	env := cli.GetEnv(ctx)
 
 	s.databasePath = cmp.Or(s.databasePath, env.Getenv("DATABASE_PATH"))
@@ -98,9 +104,30 @@ func (s *server) doInit(ctx context.Context) error {
 	s.ghToken = cmp.Or(s.ghToken, env.Getenv("GH_TOKEN"))
 	s.gistID = cmp.Or(s.gistID, env.Getenv("GIST_ID"))
 	s.host = cmp.Or(s.host, env.Getenv("HOST"))
-	s.tgOwner = cmp.Or(s.tgOwner, parseInt(env.Getenv("TG_OWNER")))
 	s.tgSecret = cmp.Or(s.tgSecret, env.Getenv("TG_SECRET"))
 	s.tgToken = cmp.Or(s.tgToken, env.Getenv("TG_TOKEN"))
+
+	if s.tgOwner == 0 {
+		if raw := env.Getenv("TG_OWNER"); raw != "" {
+			owner, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				return fmt.Errorf("invalid TG_OWNER %q: %w", raw, err)
+			}
+			s.tgOwner = owner
+		}
+	}
+	if s.tgToken == "" {
+		return errors.New("TG_TOKEN environment variable is not set")
+	}
+	if s.tgSecret == "" {
+		return errors.New("TG_SECRET environment variable is not set")
+	}
+	if s.gistID == "" {
+		return errors.New("GIST_ID environment variable is not set")
+	}
+	if s.host == "" {
+		return errNoHost
+	}
 
 	if s.httpc == nil {
 		// Allow time for LLM API responses.
@@ -134,6 +161,12 @@ func (s *server) doInit(ctx context.Context) error {
 	} else {
 		s.store = cache.NewMem(ctx, kvCacheTTL)
 	}
+	defer func() {
+		if retErr != nil && s.store != nil {
+			_ = s.store.Close()
+			s.store = nil
+		}
+	}()
 
 	opts := bot.Opts{
 		Token:        s.tgToken,
@@ -173,14 +206,6 @@ func (s *server) doInit(ctx context.Context) error {
 
 	s.initRoutes()
 	return nil
-}
-
-func parseInt(s string) int64 {
-	i, err := strconv.ParseInt(s, 10, 64)
-	if err != nil {
-		return 0
-	}
-	return i
 }
 
 func (s *server) telegramParams(httpMethod, apiMethod string, body any) request.Params {
@@ -228,6 +253,9 @@ func (s *server) loadFromGist(ctx context.Context) error {
 	}
 	files := make(map[string]string, len(g.Files))
 	for name, file := range g.Files {
+		if file.Truncated {
+			return fmt.Errorf("gist file %q is truncated", name)
+		}
 		files[name] = file.Content
 	}
 	return s.bot.Load(ctx, files)

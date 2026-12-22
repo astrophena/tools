@@ -1,5 +1,7 @@
 [Unit]
 Description=starlet
+Requires=starlet.socket starlet-admin.socket
+After=starlet.socket starlet-admin.socket network-online.target
 
 [Service]
 Type=notify
@@ -10,6 +12,8 @@ ExecStart=/srv/starlet/current/bin/starlet \
 # Managed by Ansible, see https://github.com/astrophena/infra?tab=readme-ov-file#managed-services.
 EnvironmentFile=/etc/starlet/secrets.env
 Environment="DATABASE_PATH=/var/lib/starlet/store.json"
+Environment="LLM_USAGE_PATH=/var/lib/starlet/llm-usage.json"
+WorkingDirectory=/var/lib/starlet
 
 User=starlet
 DynamicUser=yes
@@ -40,15 +44,18 @@ ProtectHostname=yes
 RestrictRealtime=yes
 ProtectKernelLogs=yes
 ProtectClock=yes
+MemoryDenyWriteExecute=yes
 RemoveIPC=yes
 KeyringMode=private
 UMask=0077
 LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @privileged @raw-io @reboot @resources @swap
 
 # Resource limits
 OOMScoreAdjust=500
 LimitNOFILE=1024:524288
-LimitNPROC=100
+TasksMax=100
 LimitMEMLOCK=0

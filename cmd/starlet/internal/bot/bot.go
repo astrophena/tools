@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"go.astrophena.name/base/request"
 	"go.astrophena.name/base/tgmarkup"
@@ -35,8 +36,13 @@ import (
 )
 
 const (
-	mainFile          = "bot.star"
-	errorTemplateFile = "error.tmpl"
+	mainFile             = "bot.star"
+	errorTemplateFile    = "error.tmpl"
+	maxWebhookBytes      = 1 << 20
+	maxExecutionSteps    = 10_000_000
+	starlarkCallTimeout  = 55 * time.Second
+	errorReportTimeout   = 10 * time.Second
+	maxTelegramTextRunes = 4096
 )
 
 var (
@@ -64,6 +70,7 @@ func init() {
 type Bot struct {
 	opts     Opts
 	llm      func() *starlarkstruct.Module
+	loadMu   sync.Mutex
 	instance atomic.Pointer[instance]
 }
 
@@ -71,7 +78,7 @@ type Bot struct {
 type instance struct {
 	errorTemplate string
 	intr          *interpreter.Interpreter
-	handle        starlark.Value
+	handle        starlark.Callable
 }
 
 // Opts configures a Bot.
@@ -128,36 +135,61 @@ func (b *Bot) Load(ctx context.Context, files map[string]string) error {
 		return errNoMainFile
 	}
 
+	b.loadMu.Lock()
+	defer b.loadMu.Unlock()
+
 	files = maps.Clone(files)
 	starlarkLogger := b.opts.Logger.WithGroup("starlark")
 
 	intr := &interpreter.Interpreter{
 		Predeclared: b.environment(files, b.llm()).stringDict(),
 		Logger: func(file string, line int, message string) {
+			if b.opts.Scrubber != nil {
+				message = b.opts.Scrubber.Replace(message)
+			}
 			starlarkLogger.Info(message, "file", file, "line", line)
 		},
+		MaxExecutionSteps: maxExecutionSteps,
 		Packages: map[string]interpreter.Loader{
 			interpreter.MainPkg: interpreter.MemoryLoader(files),
 			"starlet":           interpreter.FSLoader(libFS),
 		},
 	}
-	if err := intr.Init(ctx); err != nil {
+
+	loadCtx, cancel := context.WithTimeout(ctx, starlarkCallTimeout)
+	defer cancel()
+
+	if err := intr.Init(loadCtx); err != nil {
 		return err
 	}
 
-	mod, err := intr.LoadModule(ctx, interpreter.MainPkg, mainFile)
+	mod, err := intr.LoadModule(loadCtx, interpreter.MainPkg, mainFile)
 	if err != nil {
 		return err
 	}
-	if hook, ok := mod["on_load"]; ok {
-		if _, err := starlark.Call(intr.Thread(ctx), hook, nil, nil); err != nil {
+
+	var handle starlark.Callable
+	if h, ok := mod["handle"]; ok {
+		callable, ok := h.(starlark.Callable)
+		if !ok {
+			return fmt.Errorf("handle must be callable, got %s", h.Type())
+		}
+		handle = callable
+	}
+
+	if hookVal, ok := mod["on_load"]; ok {
+		hook, ok := hookVal.(starlark.Callable)
+		if !ok {
+			return fmt.Errorf("on_load must be callable, got %s", hookVal.Type())
+		}
+		if _, err := intr.Call(loadCtx, hook, nil, nil); err != nil {
 			return err
 		}
 	}
 
 	b.instance.Store(&instance{
 		intr:          intr,
-		handle:        mod["handle"],
+		handle:        handle,
 		errorTemplate: cmp.Or(files[errorTemplateFile], defaultErrorTemplate),
 	})
 
@@ -166,19 +198,25 @@ func (b *Bot) Load(ctx context.Context, files map[string]string) error {
 
 // HandleTelegramWebhook handles a Telegram webhook request.
 func (b *Bot) HandleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
-	if subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Telegram-Bot-Api-Secret-Token")), []byte(b.opts.Secret)) != 1 {
+	if b.opts.Secret == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Telegram-Bot-Api-Secret-Token")), []byte(b.opts.Secret)) != 1 {
 		web.RespondJSONError(w, r, web.ErrNotFound)
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxWebhookBytes)
+
 	var rawUpdate map[string]any
 	if err := json.NewDecoder(r.Body).Decode(&rawUpdate); err != nil {
-		web.RespondJSONError(w, r, err)
+		if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+			web.RespondJSONError(w, r, web.StatusErr(http.StatusRequestEntityTooLarge))
+			return
+		}
+		web.RespondJSONError(w, r, fmt.Errorf("%w: invalid update JSON", web.ErrBadRequest))
 		return
 	}
 	update, err := go2star.To(rawUpdate)
 	if err != nil {
-		web.RespondJSONError(w, r, err)
+		web.RespondJSONError(w, r, fmt.Errorf("%w: unsupported update value", web.ErrBadRequest))
 		return
 	}
 
@@ -188,13 +226,16 @@ func (b *Bot) HandleTelegramWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx := r.Context()
+	ctx, cancel := context.WithTimeout(r.Context(), starlarkCallTimeout)
+	defer cancel()
+
+	chatID := b.errorChatID(rawUpdate)
 	if inst.handle == nil {
-		b.reportError(ctx, inst.errorTemplate, b.lookupChatID(rawUpdate), w, errNoHandleFunc)
+		b.reportError(ctx, inst.errorTemplate, chatID, w, errNoHandleFunc)
 		return
 	}
-	if _, err := starlark.Call(inst.intr.Thread(ctx), inst.handle, starlark.Tuple{update}, nil); err != nil {
-		b.reportError(ctx, inst.errorTemplate, b.lookupChatID(rawUpdate), w, err)
+	if _, err := inst.intr.Call(ctx, inst.handle, starlark.Tuple{update}, nil); err != nil {
+		b.reportError(ctx, inst.errorTemplate, chatID, w, err)
 		return
 	}
 
@@ -205,22 +246,14 @@ type statusResponse struct {
 	Status string `json:"status"`
 }
 
-func (b *Bot) lookupChatID(update map[string]any) int64 {
-	msg, ok := update["message"].(map[string]any)
-	if !ok {
+func (b *Bot) errorChatID(update map[string]any) int64 {
+	if b.opts.Owner != 0 {
 		return b.opts.Owner
 	}
-
-	chat, ok := msg["chat"].(map[string]any)
-	if !ok {
-		return b.opts.Owner
-	}
-
-	if fid, ok := chat["id"].(float64); ok {
-		return int64(fid)
-	}
-
-	return b.opts.Owner
+	msg, _ := update["message"].(map[string]any)
+	chat, _ := msg["chat"].(map[string]any)
+	id, _ := chat["id"].(float64)
+	return int64(id)
 }
 
 type linkPreviewOptions struct {
@@ -241,33 +274,57 @@ func (b *Bot) reportError(ctx context.Context, tmpl string, chatID int64, w http
 	if b.opts.Scrubber != nil {
 		errMsg = b.opts.Scrubber.Replace(errMsg)
 	}
+	b.opts.Logger.Error("handling telegram update failed",
+		slog.String("err", errMsg),
+		slog.Int64("chat_id", chatID),
+	)
 
-	msg := message{
-		ChatID: chatID,
-		LinkPreviewOptions: linkPreviewOptions{
-			IsDisabled: true,
-		},
-	}
+	if chatID != 0 {
+		msg := message{
+			ChatID: chatID,
+			LinkPreviewOptions: linkPreviewOptions{
+				IsDisabled: true,
+			},
+			Message: tgmarkup.FromMarkdown(formatErrorMarkdown(tmpl, errMsg)),
+		}
 
-	msg.Message = tgmarkup.FromMarkdown(fmt.Sprintf(tmpl, errMsg))
+		notifyCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), errorReportTimeout)
+		defer cancel()
 
-	_, sendErr := request.Make[request.IgnoreResponse](ctx, request.Params{
-		Method:     http.MethodPost,
-		URL:        "https://api.telegram.org/bot" + b.opts.Token + "/sendMessage",
-		Body:       msg,
-		HTTPClient: b.opts.HTTPClient,
-		Headers: map[string]string{
-			"User-Agent": version.UserAgent(),
-		},
-		Scrubber: b.opts.Scrubber,
-	})
-	if sendErr != nil {
-		b.opts.Logger.Error("reporting an error failed",
-			slog.Any("err", err),
-			slog.Int64("chat_id", chatID),
-			slog.Any("send_err", sendErr),
-		)
+		_, sendErr := request.Make[request.IgnoreResponse](notifyCtx, request.Params{
+			Method:     http.MethodPost,
+			URL:        "https://api.telegram.org/bot" + b.opts.Token + "/sendMessage",
+			Body:       msg,
+			HTTPClient: b.opts.HTTPClient,
+			Headers: map[string]string{
+				"User-Agent": version.UserAgent(),
+			},
+			Scrubber: b.opts.Scrubber,
+		})
+		if sendErr != nil {
+			b.opts.Logger.Error("reporting an error failed",
+				slog.String("err", errMsg),
+				slog.Int64("chat_id", chatID),
+				slog.Any("send_err", sendErr),
+			)
+		}
 	}
 
 	web.RespondJSON(w, statusResponse{Status: "ok"})
+}
+
+func formatErrorMarkdown(tmpl, errMsg string) string {
+	// Escape code fences in the error and reserve space for the template.
+	errMsg = strings.ReplaceAll(errMsg, "```", "``\u200b`")
+	const maxErrRunes = maxTelegramTextRunes - 256
+	if runes := []rune(errMsg); len(runes) > maxErrRunes {
+		errMsg = string(runes[:maxErrRunes]) + "\n..."
+	}
+	if strings.Contains(tmpl, "%v") {
+		return strings.Replace(tmpl, "%v", errMsg, 1)
+	}
+	if strings.Contains(tmpl, "%s") {
+		return strings.Replace(tmpl, "%s", errMsg, 1)
+	}
+	return tmpl + "\n\n" + errMsg
 }

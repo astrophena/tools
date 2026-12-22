@@ -13,6 +13,8 @@ import (
 	"testing"
 
 	"go.astrophena.name/base/cli"
+	"go.astrophena.name/base/testutil"
+	"go.astrophena.name/base/txtar"
 )
 
 func TestRun(t *testing.T) {
@@ -141,7 +143,7 @@ func TestRun(t *testing.T) {
 
 			root := t.TempDir()
 			if !tc.noRecipe {
-				writeRecipe(t, root)
+				extractRecipe(t, root, "testdata/dotfiles.txtar")
 			}
 			if tc.setup != nil {
 				tc.setup(t, root)
@@ -186,38 +188,64 @@ func TestRun(t *testing.T) {
 	}
 }
 
-func writeRecipe(t *testing.T, root string) {
+func extractRecipe(t *testing.T, root, fixture string) {
 	t.Helper()
-
-	if err := os.MkdirAll(filepath.Join(root, "bash"), 0o755); err != nil {
+	ar, err := txtar.ParseFile(fixture)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "bash", "rc"), []byte("test\n"), 0o644); err != nil {
+	testutil.ExtractTxtar(t, ar, root)
+}
+
+func TestApplySharesLockAcrossEnvironments(t *testing.T) {
+	root := t.TempDir()
+	extractRecipe(t, root, "testdata/dotfiles.txtar")
+	home := t.TempDir()
+	lock, err := acquireLock(rootLockPath(home, root))
+	if err != nil {
 		t.Fatal(err)
 	}
-	recipe := `# vim: ft=starlark shiftwidth=4
+	defer lock.Close()
+	for _, runtimeDir := range []string{"", t.TempDir()} {
+		env := &cli.Env{Args: []string{"-C", root, "apply"}, Stdout: new(bytes.Buffer), Stderr: new(bytes.Buffer), Getenv: func(key string) string {
+			switch key {
+			case "HOME":
+				return home
+			case "XDG_RUNTIME_DIR":
+				return runtimeDir
+			}
+			return ""
+		}}
+		if err := cli.Run(cli.WithEnv(t.Context(), env), new(app)); err == nil || !strings.Contains(err.Error(), "already running") {
+			t.Fatalf("with XDG_RUNTIME_DIR=%q: got %v, want locked", runtimeDir, err)
+		}
+	}
+}
 
-def dotfiles():
-    fs.dir("~/local/data/bash")
-    fs.symlink("bash/rc", "~/.bashrc")
-
-def cache():
-    fs.dir("~/local/cache")
-
-task(
-    id="dotfiles",
-    name="Link dotfiles",
-    tags=["filesystem", "shell"],
-    run=dotfiles,
-)
-task(
-    id="cache",
-    name="Create cache",
-    tags=["filesystem"],
-    run=cache,
-)
-`
-	if err := os.WriteFile(filepath.Join(root, "BOOT.star"), []byte(recipe), 0o644); err != nil {
+func TestApplyPreservesDestinationSymlinks(t *testing.T) {
+	root := t.TempDir()
+	home := t.TempDir()
+	env := &cli.Env{Args: []string{"-C", root, "apply"}, Stdout: new(bytes.Buffer), Stderr: new(bytes.Buffer), Getenv: func(key string) string {
+		if key == "HOME" {
+			return home
+		}
+		return ""
+	}}
+	extractRecipe(t, root, "testdata/write-links.txtar")
+	for _, name := range []string{"link", "other-link"} {
+		if err := os.Symlink(name+".target", filepath.Join(root, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cli.Run(cli.WithEnv(t.Context(), env), new(app)); err != nil {
 		t.Fatal(err)
+	}
+	for name, want := range map[string]string{"link": "one", "other-link": "two"} {
+		if dest, err := os.Readlink(filepath.Join(root, name)); err != nil || dest != name+".target" {
+			t.Fatalf("%s no longer links to the original target: %q, %v", name, dest, err)
+		}
+		if content, err := os.ReadFile(filepath.Join(root, name+".target")); err != nil || string(content) != want {
+			t.Fatalf("%s target = %q, %v; want %q", name, content, err, want)
+		}
 	}
 }

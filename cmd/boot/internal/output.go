@@ -42,7 +42,7 @@ func (p printer) plan(runs []taskRun, verbose bool) {
 			continue
 		}
 		fmt.Fprintf(p.w, "[%d/%d] Planning task %s: %s\n", i+1, len(runs), r.task.id, r.task.name)
-		if r.status == taskPrepareFailed {
+		if r.err != nil {
 			fmt.Fprintf(p.w, "%s %s: %v\n", p.paint("fail", colorRed), r.task.id, r.err)
 		}
 		for _, action := range r.actions {
@@ -61,7 +61,7 @@ func (p printer) plan(runs []taskRun, verbose bool) {
 func (p printer) verbose(runs []taskRun) {
 	for i := range runs {
 		r := &runs[i]
-		if r.status < taskPending {
+		if r.status < taskPending && len(r.actions) == 0 {
 			continue
 		}
 		fmt.Fprintf(p.w, "[%d/%d] Applying task %s: %s\n", i+1, len(runs), r.task.id, r.task.name)

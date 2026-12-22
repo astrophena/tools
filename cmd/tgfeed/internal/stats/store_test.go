@@ -6,6 +6,7 @@ package stats
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -106,4 +107,41 @@ func TestStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	testutil.AssertEqual(t, *loaded, older)
+}
+
+func TestFileStoreConnections(t *testing.T) {
+	t.Chdir(t.TempDir())
+	dir := "state #1"
+	writer := OpenWriter(dir)
+	if err := writer.Bootstrap(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, store := range []*Store{OpenWriter(dir), OpenReader(dir)} {
+		db, err := store.open(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = store.Close() })
+		want := map[string]string{"journal_mode": "wal", "busy_timeout": "5000", "temp_store": "2", "foreign_keys": "1"}
+		if store.readOnly {
+			want["query_only"] = "1"
+		} else {
+			want["synchronous"] = "1"
+		}
+		for pragma, value := range want {
+			var got string
+			if err := db.QueryRowContext(t.Context(), "PRAGMA "+pragma).Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if got != value {
+				t.Errorf("reader=%t: %s = %s, want %s", store.readOnly, pragma, got, value)
+			}
+		}
+	}
+	if got := sqliteFileURI(filepath.Join("a?b", "c#d")); got != "file:a%3Fb/c%23d" {
+		t.Errorf("sqliteFileURI: got %q", got)
+	}
 }

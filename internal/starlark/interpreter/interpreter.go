@@ -100,6 +100,10 @@ type Interpreter struct {
 	// Logger handles Starlark print calls. It defaults to writing to stderr.
 	Logger func(file string, line int, message string)
 
+	// MaxExecutionSteps bounds Starlark evaluation steps per thread.
+	// Zero means unlimited.
+	MaxExecutionSteps uint64
+
 	// PreExec runs before a script starts. Calls can nest through exec.
 	PreExec func(th *starlark.Thread, module ModuleKey)
 
@@ -109,6 +113,7 @@ type Interpreter struct {
 	init    atomic.Bool
 	globals starlark.StringDict
 	modules syncx.Map[ModuleKey, *loadedModule]
+	loadMu  sync.Mutex // guards loadedModule.loading
 
 	visitedMu sync.Mutex
 	visited   []ModuleKey
@@ -170,18 +175,20 @@ func resolveModule(th *starlark.Thread, ref string) (ModuleKey, error) {
 			Path:    path.Join(path.Dir(current.Path), ref),
 		}
 	}
-	if key.Path == ".." || strings.HasPrefix(key.Path, "../") {
+	if key.Path == ".." || strings.HasPrefix(key.Path, "../") || strings.HasPrefix(key.Path, "/") {
 		return ModuleKey{}, errors.New("outside the package root")
 	}
 	return key, nil
 }
 
 type loadedModule struct {
-	dict starlark.StringDict
-	err  error
+	loading *loadedModule // the dependency currently being evaluated or waited for
+	done    chan struct{}
+	dict    starlark.StringDict
+	err     error
 }
 
-// A nil module is still loading. This marker reserves a module for exec.
+// This marker reserves a module for exec.
 var executedModule = &loadedModule{}
 
 // Init installs the predeclared globals and loads @stdlib//builtins.star
@@ -209,40 +216,66 @@ func (intr *Interpreter) Init(ctx context.Context) error {
 
 // LoadModule loads a file from pkg and caches its globals or error.
 // An interrupted load can be retried.
-// If the module is already being loaded, LoadModule reports a cycle.
+// A cycle between loads is an error, even if they started on different goroutines.
 func (intr *Interpreter) LoadModule(ctx context.Context, pkg, path string) (starlark.StringDict, error) {
 	key, err := resolveModule(nil, "@"+pkg+"//"+path)
 	if err != nil {
 		return nil, err
 	}
-	return intr.loadModule(ctx, key)
+	return intr.loadModule(ctx, key, nil)
 }
 
-func (intr *Interpreter) loadModule(ctx context.Context, key ModuleKey) (starlark.StringDict, error) {
-	if m, found := intr.modules.LoadOrStore(key, nil); found {
-		switch m {
-		case nil:
-			return nil, errors.New("cycle in the module dependency graph")
-		case executedModule:
+func (intr *Interpreter) loadModule(ctx context.Context, key ModuleKey, parent *loadedModule) (starlark.StringDict, error) {
+	if parent != nil {
+		defer func() {
+			intr.loadMu.Lock()
+			parent.loading = nil
+			intr.loadMu.Unlock()
+		}()
+	}
+
+	for {
+		pending := &loadedModule{
+			done: make(chan struct{}),
+			err:  fmt.Errorf("panic when loading %q", key),
+		}
+		existing, found := intr.modules.LoadOrStore(key, pending)
+		if existing == executedModule {
 			return nil, errors.New("the module has been exec'ed before and therefore is not loadable")
-		default:
-			return m.dict, m.err
 		}
-	}
-
-	m := &loadedModule{
-		err: fmt.Errorf("panic when loading %q", key),
-	}
-	defer func() {
-		if errors.Is(m.err, context.Canceled) || errors.Is(m.err, context.DeadlineExceeded) {
-			intr.modules.Delete(key)
-			return
+		if parent != nil {
+			// Include dependencies owned by other goroutines, not just this
+			// goroutine's call stack. Each evaluation loads one child at a time.
+			intr.loadMu.Lock()
+			for m := existing; m != nil; m = m.loading {
+				if m == parent {
+					intr.loadMu.Unlock()
+					return nil, errors.New("cycle in the module dependency graph")
+				}
+			}
+			parent.loading = existing
+			intr.loadMu.Unlock()
 		}
-		intr.modules.Store(key, m)
-	}()
-
-	m.dict, m.err = intr.runModule(ctx, key, threadLoading)
-	return m.dict, m.err
+		if !found {
+			defer func() {
+				if errors.Is(pending.err, context.Canceled) || errors.Is(pending.err, context.DeadlineExceeded) {
+					intr.modules.Delete(key)
+				}
+				close(pending.done)
+			}()
+			pending.dict, pending.err = intr.runModule(ctx, key, threadLoading, pending)
+			return pending.dict, pending.err
+		}
+		select {
+		case <-existing.done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if errors.Is(existing.err, context.Canceled) || errors.Is(existing.err, context.DeadlineExceeded) {
+			continue
+		}
+		return existing.dict, existing.err
+	}
 }
 
 // ExecModule executes a script from pkg and returns its globals.
@@ -262,7 +295,11 @@ func (intr *Interpreter) execModule(ctx context.Context, key ModuleKey) (starlar
 		}
 		return nil, errors.New("the module has been loaded before and therefore is not executable")
 	}
-	return intr.runModule(ctx, key, threadExecing)
+	dict, err := intr.runModule(ctx, key, threadExecing, nil)
+	if errors.Is(err, ErrNoModule) || errors.Is(err, ErrNoPackage) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		intr.modules.Delete(key)
+	}
+	return dict, err
 }
 
 // Visited returns the source modules in the order evaluation started.
@@ -275,7 +312,7 @@ func (intr *Interpreter) Visited() []ModuleKey {
 // LoadSource reads a file from a package. The thread must be evaluating a
 // module, and ref uses the same path syntax as load and exec.
 func (intr *Interpreter) LoadSource(th *starlark.Thread, ref string) (string, error) {
-	if th.Local(threadKindKey) == nil {
+	if th == nil || th.Local(threadKindKey) == nil {
 		return "", errors.New("wrong kind of thread (not enough information to " +
 			"resolve the file reference), only threads that do 'load' and 'exec' can call this function")
 	}
@@ -299,12 +336,18 @@ func (intr *Interpreter) LoadSource(th *starlark.Thread, ref string) (string, er
 }
 
 // Thread creates a Starlark thread for calling functions from Go. Builtins can
-// retrieve ctx through [Context]. Use [Interpreter.LoadModule] or
+// retrieve ctx through [Context]. Use [Interpreter.Call] to bind ctx
+// cancellation to the thread, and [Interpreter.LoadModule] or
 // [Interpreter.ExecModule] to evaluate files.
 func (intr *Interpreter) Thread(ctx context.Context) *starlark.Thread {
 	th := &starlark.Thread{
 		Print: func(th *starlark.Thread, msg string) {
-			position := th.CallFrame(1).Pos
+			var position syntax.Position
+			if depth := th.CallStackDepth(); depth > 1 {
+				position = th.CallFrame(1).Pos
+			} else if depth == 1 {
+				position = th.CallFrame(0).Pos
+			}
 			if intr.Logger != nil {
 				intr.Logger(position.Filename(), int(position.Line), msg)
 			} else {
@@ -312,8 +355,26 @@ func (intr *Interpreter) Thread(ctx context.Context) *starlark.Thread {
 			}
 		},
 	}
+	if intr.MaxExecutionSteps > 0 {
+		th.SetMaxExecutionSteps(intr.MaxExecutionSteps)
+	}
 	th.SetLocal(threadCtxKey, ctx)
 	return th
+}
+
+// Call invokes fn on a fresh thread bound to ctx cancellation and step limits.
+func (intr *Interpreter) Call(ctx context.Context, fn starlark.Callable, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	th := intr.Thread(ctx)
+	stop := context.AfterFunc(ctx, func() { th.Cancel(ctx.Err().Error()) })
+	defer stop()
+	val, err := starlark.Call(th, fn, args, kwargs)
+	if canceled := ctx.Err(); canceled != nil {
+		return nil, canceled
+	}
+	return val, err
 }
 
 func (intr *Interpreter) exec(th *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
@@ -349,7 +410,7 @@ func (intr *Interpreter) invokeLoader(key ModuleKey) (dict starlark.StringDict, 
 	return loader(key.Path)
 }
 
-func (intr *Interpreter) runModule(ctx context.Context, key ModuleKey, kind threadKind) (starlark.StringDict, error) {
+func (intr *Interpreter) runModule(ctx context.Context, key ModuleKey, kind threadKind, current *loadedModule) (starlark.StringDict, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -367,7 +428,7 @@ func (intr *Interpreter) runModule(ctx context.Context, key ModuleKey, kind thre
 		if err != nil {
 			return nil, err
 		}
-		dict, err := intr.loadModule(ctx, key)
+		dict, err := intr.loadModule(ctx, key, current)
 		// Preserve the inner backtrace, as in exec.
 		if evalErr, ok := errors.AsType[*starlark.EvalError](err); ok {
 			err = errors.New(evalErr.Backtrace())

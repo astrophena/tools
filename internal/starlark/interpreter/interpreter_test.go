@@ -20,7 +20,9 @@ import (
 	"flag"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 
 	"go.astrophena.name/base/testutil"
 	"go.astrophena.name/base/txtar"
@@ -65,6 +67,56 @@ func TestLoadModuleAfterCancellation(t *testing.T) {
 	}
 }
 
+func TestConcurrentLoadDependencies(t *testing.T) {
+	for name, tc := range map[string]struct {
+		deps  map[string]string
+		cycle bool
+	}{
+		"shared": {deps: map[string]string{"a": "shared", "b": "shared"}},
+		"cycle":  {deps: map[string]string{"a": "middle", "middle": "b", "b": "a"}, cycle: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var roots sync.WaitGroup
+				roots.Add(2)
+				intr := &Interpreter{Packages: map[string]Loader{
+					MainPkg: func(path string) (starlark.StringDict, string, error) {
+						if path == "a" || path == "b" {
+							// Both calls must own their roots before either attempts a load.
+							roots.Done()
+							roots.Wait()
+						}
+						if dep, ok := tc.deps[path]; ok {
+							return nil, `load("` + dep + `", depvalue="value"); value = depvalue`, nil
+						}
+						return nil, "value = 1", nil
+					},
+				}}
+				if err := intr.Init(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				errs := make(chan error, 2)
+				for _, path := range []string{"a", "b"} {
+					go func() {
+						_, err := intr.LoadModule(t.Context(), MainPkg, path)
+						errs <- err
+					}()
+				}
+				for range 2 {
+					err := <-errs
+					if tc.cycle {
+						if err == nil || !strings.Contains(err.Error(), "cycle in the module dependency graph") {
+							t.Fatalf("load error: %v, want cycle", err)
+						}
+					} else if err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+		})
+	}
+}
+
 func TestResolveModule(t *testing.T) {
 	t.Parallel()
 	thread := new(starlark.Thread)
@@ -96,6 +148,11 @@ func TestResolveModule(t *testing.T) {
 		"outside_absolute": {
 			thread: thread,
 			ref:    "//..",
+			err:    "outside the package root",
+		},
+		"extra_leading_slash": {
+			thread: thread,
+			ref:    "///mod.star",
 			err:    "outside the package root",
 		},
 		"missing_local": {

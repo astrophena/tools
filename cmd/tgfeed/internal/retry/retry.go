@@ -8,6 +8,7 @@ package retry
 import (
 	"encoding/json"
 	"math"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -48,8 +49,12 @@ func FromBody(host string, body []byte) (time.Duration, bool) {
 // After parses an HTTP Retry-After value.
 // A past date returns zero.
 func After(header string) (time.Duration, bool) {
+	header = strings.TrimSpace(header)
 	if delay, ok := delaySeconds(header); ok {
 		return delay, true
+	}
+	if t, err := http.ParseTime(header); err == nil {
+		return max(time.Until(t), 0), true
 	}
 	if t, err := time.Parse(time.RFC1123, header); err == nil {
 		return max(time.Until(t), 0), true

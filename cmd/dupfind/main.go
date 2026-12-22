@@ -59,48 +59,73 @@ func lookup(dir string) ([]dup, error) {
 	}
 	defer root.Close()
 
+	type candidate struct {
+		rel  string
+		size int64
+	}
 	var (
-		dups   []dup
-		hashes = make(map[[sha256.Size]byte]string)
+		candidates []candidate
+		sizeCounts = make(map[int64]int)
 	)
-
 	if err := fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-
-		if d.IsDir() {
+		if !d.Type().IsRegular() {
 			return nil
 		}
-
-		rel := filepath.FromSlash(path)
-		f, err := root.Open(rel)
+		info, err := d.Info()
 		if err != nil {
 			return err
 		}
-		defer f.Close()
-
-		h := sha256.New()
-		if _, err := io.Copy(h, f); err != nil {
-			return err
-		}
-
-		var sum [sha256.Size]byte
-		h.Sum(sum[:0])
-
-		if prev, ok := hashes[sum]; ok {
-			dups = append(dups, dup{
-				cur:  rel,
-				prev: prev,
-			})
-			return nil
-		}
-
-		hashes[sum] = rel
+		size := info.Size()
+		candidates = append(candidates, candidate{
+			rel:  filepath.FromSlash(path),
+			size: size,
+		})
+		sizeCounts[size]++
 		return nil
 	}); err != nil {
 		return nil, err
 	}
 
+	var (
+		dups   []dup
+		hashes = make(map[[sha256.Size]byte]string)
+	)
+	for _, c := range candidates {
+		if sizeCounts[c.size] < 2 {
+			continue
+		}
+		sum, err := hashFile(root, c.rel)
+		if err != nil {
+			return nil, err
+		}
+		if prev, ok := hashes[sum]; ok {
+			dups = append(dups, dup{
+				cur:  c.rel,
+				prev: prev,
+			})
+			continue
+		}
+		hashes[sum] = c.rel
+	}
+
 	return dups, nil
+}
+
+func hashFile(root *os.Root, rel string) ([sha256.Size]byte, error) {
+	var sum [sha256.Size]byte
+	f, err := root.Open(rel)
+	if err != nil {
+		return sum, err
+	}
+	defer f.Close()
+
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return sum, err
+	}
+	h.Sum(sum[:0])
+	return sum, nil
 }

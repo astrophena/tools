@@ -83,6 +83,21 @@ def _new(
                 forwarded_handler=forwarded_handler,
             )
 
+        if "my_chat_member" in update and leave_unauthorized_groups:
+            chat = update["my_chat_member"].get("chat")
+            status = (
+                update["my_chat_member"].get("new_chat_member", {}).get("status", "")
+            )
+            if (
+                chat != None
+                and chat.get("type") in ("group", "supergroup")
+                and status in ("member", "administrator")
+                and not is_allowed_chat(chat["id"])
+            ):
+                print("left unauthorized group chat %s" % chat["id"])
+                tg.leave_chat(chat["id"])
+                return True
+
         print("unknown update: ", repr(update))
 
     def handle_message(
@@ -106,20 +121,20 @@ def _new(
         if should_ignore_group_message(message):
             return True
 
-        if before_message != None:
-            before_message(message)
-
         if handle_unauthorized_message(message):
             return True
+
+        if before_message != None:
+            before_message(message)
 
         if forwarded_handler != None and _is_forwarded_message(message):
             if forwarded_handler(message):
                 return True
 
-        message = _strip_bot_mention(message)
         if dispatch_command(message):
             return True
 
+        message = _strip_bot_mention(message)
         if fallback != None:
             fallback(message)
             return True
@@ -144,12 +159,19 @@ def _new(
             return
         cmd.action(message, args)
 
+    def clear_unauthorized_commands(chat_id):
+        key = "tgbot_cleared_cmds_%d" % chat_id
+        if kvcache.get(key) != None:
+            return
+        set_commands_for_chat([], chat_id)
+        kvcache.set(key, True)
+
     def handle_unauthorized_message(message):
         chat_id = tg.chat_id(message)
         if is_allowed_chat(chat_id):
             return False
 
-        set_commands_for_chat([], chat_id)
+        clear_unauthorized_commands(chat_id)
 
         parsed = _parse_command(message)
         if parsed != None and not parsed.is_for_this_bot:
@@ -169,9 +191,8 @@ def _new(
             if unauthorized_forward_ack != "":
                 tg.reply(message, unauthorized_forward_ack)
             print("forwarded message from %s" % chat_id)
-            return True
 
-        return False
+        return True
 
     def dispatch_command(message):
         """Dispatches a leading Telegram command, if present."""
@@ -251,17 +272,17 @@ def _parse_command_name(token):
     parts = token.split("@", 1)
     if len(parts) == 1:
         return parts[0], True
-    return parts[0], parts[1] == config.bot_username
+    return parts[0], parts[1].lower() == config.bot_username.lower()
 
 
 def _parse_command(message):
     """Parses a leading Telegram bot_command entity from message."""
-    entities = _command_entities(message)
-    if len(entities) == 0:
-        return None
-
-    entity = entities[0]
-    if entity["type"] != "bot_command" or entity["offset"] != 0:
+    entity = None
+    for candidate in _command_entities(message):
+        if candidate.get("type") == "bot_command" and candidate.get("offset") == 0:
+            entity = candidate
+            break
+    if entity == None:
         return None
 
     msg_text = _text(message)
@@ -304,7 +325,12 @@ def _is_group_chat(message):
 
 
 def _is_forwarded_message(message):
-    return "forward_from" in message
+    return (
+        "forward_origin" in message
+        or "forward_from" in message
+        or "forward_from_chat" in message
+        or "forward_sender_name" in message
+    )
 
 
 def _is_reply_to_bot(message):
@@ -315,11 +341,37 @@ def _is_reply_to_bot(message):
     )
 
 
+def _is_username_char(ch):
+    return (
+        ("a" <= ch and ch <= "z")
+        or ("A" <= ch and ch <= "Z")
+        or ("0" <= ch and ch <= "9")
+        or ch == "_"
+    )
+
+
+def _find_bot_mention(text, start=0):
+    target = "@" + config.bot_username.lower()
+    # Keep offsets in the original UTF-8 string: lowercasing can change its byte length.
+    idx = text.find("@", start)
+    for _ in range(len(text)):
+        if idx == -1:
+            return -1
+        end = idx + len(target)
+        if end <= len(text) and text[idx:end].lower() == target:
+            prev_ok = idx == 0 or not _is_username_char(text[idx - 1])
+            next_ok = end == len(text) or not _is_username_char(text[end])
+            if prev_ok and next_ok:
+                return idx
+        idx = text.find("@", idx + 1)
+    return -1
+
+
 def _contains_bot_mention(message):
     if config.bot_username == "":
         return False
     field = _text_field(message)
-    return field != "" and "@" + config.bot_username in message[field]
+    return field != "" and _find_bot_mention(message[field]) != -1
 
 
 def _is_addressed_to_bot(message):
@@ -339,9 +391,19 @@ def _strip_bot_mention(message):
     if field == "":
         return message
 
-    mention = "@" + config.bot_username
-    if mention in message[field]:
-        message[field] = message[field].replace(mention, "").strip()
+    text = message[field]
+    mention_len = len(config.bot_username) + 1
+    out = ""
+    pos = 0
+    for _ in range(len(text)):
+        idx = _find_bot_mention(text, pos)
+        if idx == -1:
+            out += text[pos:]
+            break
+        out += text[pos:idx]
+        pos = idx + mention_len
+    if pos > 0:
+        message[field] = out.strip()
     return message
 
 

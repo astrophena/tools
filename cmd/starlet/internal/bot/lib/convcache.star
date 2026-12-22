@@ -13,10 +13,12 @@ def _get(chat_id):
     return [] if history == None else history
 
 
-def _append(chat_id, role, text):
+def _append(chat_id, role, text, max_entries=100):
     """Appends a message (role, text) to the conversation history for a chat ID."""
     history = _get(chat_id)
     history.append((role, text))
+    if max_entries > 0 and len(history) > max_entries:
+        history = history[-max_entries:]
     kvcache.set(_cache_key(chat_id), history)
 
 

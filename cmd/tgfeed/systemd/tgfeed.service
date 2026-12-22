@@ -20,6 +20,7 @@ DynamicUser=yes
 
 # Allocate a directory for tgfeed's state.
 StateDirectory=tgfeed
+StateDirectoryMode=0700
 
 #
 # Sandboxing and Hardening
@@ -30,7 +31,7 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 
 # Make kernel and system files read-only (/usr, /boot, /etc, /var).
-ProtectSystem=full
+ProtectSystem=strict
 # Provide a private, empty /tmp and /var/tmp.
 PrivateTmp=yes
 # Provide a private /proc and hide other users' processes.
@@ -68,6 +69,10 @@ ProtectClock=yes
 MemoryDenyWriteExecute=yes
 # Remove access to legacy SysV IPC.
 RemoveIPC=yes
+UMask=0077
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
 # Filter dangerous system calls. This denylist blocks groups of syscalls
 # not needed by the service.

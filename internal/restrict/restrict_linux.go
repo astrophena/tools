@@ -21,7 +21,7 @@ func DoUnlessTesting(ctx context.Context, rules ...landlock.Rule) {
 	if testing.Testing() {
 		return
 	}
-	if err := landlock.V5.BestEffort().Restrict(rules...); err != nil {
+	if err := landlock.V11.BestEffort().Restrict(rules...); err != nil {
 		logger.Warn(ctx, "sandboxing failed", slog.Any("err", err))
 	}
 }

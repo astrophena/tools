@@ -33,6 +33,13 @@ func TestLoaders(t *testing.T) {
 	if err := os.WriteFile(file, []byte("value = 1\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	outside := filepath.Join(t.TempDir(), "secret.star")
+	if err := os.WriteFile(outside, []byte("secret = 1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dir, "escape.star")); err != nil {
+		t.Fatal(err)
+	}
 	readErr := errors.New("read failed")
 
 	cases := map[string]struct {
@@ -41,6 +48,7 @@ func TestLoaders(t *testing.T) {
 		want        string
 		wantErr     error
 		wantErrText string
+		wantAnyErr  bool
 	}{
 		"filesystem": {
 			loader: FileSystemLoader(dir),
@@ -61,6 +69,11 @@ func TestLoaders(t *testing.T) {
 			loader:      FileSystemLoader(dir),
 			path:        "..",
 			wantErrText: "outside the package root",
+		},
+		"filesystem_symlink_escape": {
+			loader:     FileSystemLoader(dir),
+			path:       "escape.star",
+			wantAnyErr: true,
 		},
 		"fs": {
 			loader: FSLoader(fstest.MapFS{
@@ -102,6 +115,12 @@ func TestLoaders(t *testing.T) {
 			if tc.wantErrText != "" {
 				if err == nil || err.Error() != tc.wantErrText {
 					t.Fatalf("loader error = %v, want %q", err, tc.wantErrText)
+				}
+				return
+			}
+			if tc.wantAnyErr {
+				if err == nil {
+					t.Fatalf("loader succeeded with %q, want error", got)
 				}
 				return
 			}

@@ -106,6 +106,33 @@ def on_load():
 	}
 }
 
+func TestWebhookRejectsEmptySecret(t *testing.T) {
+	t.Parallel()
+
+	tm := testMux(t)
+	b := bot.New(bot.Opts{
+		Token:      tgToken,
+		HTTPClient: testutil.MockHTTPClient(tm.mux),
+		KVCache:    kvcache.Module(cache.NewMem(t.Context(), time.Minute)),
+		Logger:     slog.New(slog.NewTextHandler(t.Output(), nil)),
+	})
+	if err := b.Load(t.Context(), map[string]string{"bot.star": "def handle(u):\n    pass\n"}); err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/telegram", b.HandleTelegramWebhook)
+	_, err := request.Make[request.IgnoreResponse](t.Context(), request.Params{
+		Method:         http.MethodPost,
+		URL:            "/telegram",
+		Body:           json.RawMessage(`{}`),
+		WantStatusCode: http.StatusNotFound,
+		HTTPClient:     testutil.MockHTTPClient(mux),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 func testBot(t *testing.T, m *mux, files map[string]string) *bot.Bot {
 	t.Helper()
 	b := bot.New(bot.Opts{

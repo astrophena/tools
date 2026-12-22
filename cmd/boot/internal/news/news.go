@@ -6,7 +6,6 @@
 package news
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -20,6 +19,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"unicode"
 	"unicode/utf8"
 
 	"go.astrophena.name/base/request"
@@ -30,6 +30,8 @@ import (
 	"go.starlark.net/starlark"
 	"go.starlark.net/starlarkstruct"
 )
+
+const maxFeedResponseBytes = 10 << 20
 
 // Module returns the Starlark news module.
 func Module(rt *boot.Runtime) *starlarkstruct.Module {
@@ -106,7 +108,7 @@ func (m *module) apply(ctx context.Context, feedURL, name string, setSummary fun
 		return "", fmt.Errorf("fetch news %s: %w", feedURL, err)
 	}
 
-	displayName := cmp.Or(name, strings.TrimSpace(feed.Title), feedURL)
+	displayName := sanitizeTerminalText(cmp.Or(name, strings.TrimSpace(feed.Title), feedURL))
 	path, err := statePath(m.rt)
 	if err != nil {
 		return "", fmt.Errorf("resolve news state path: %w", err)
@@ -174,9 +176,10 @@ func validateFeedURL(raw string) (*url.URL, error) {
 
 func (m *module) fetchFeed(ctx context.Context, feedURL string) (*gofeed.Feed, error) {
 	body, err := request.Make[request.Bytes](ctx, request.Params{
-		Method:     http.MethodGet,
-		URL:        feedURL,
-		HTTPClient: m.httpClient,
+		Method:           http.MethodGet,
+		URL:              feedURL,
+		HTTPClient:       m.httpClient,
+		MaxResponseBytes: maxFeedResponseBytes,
 		Headers: map[string]string{
 			"User-Agent": version.UserAgent(),
 		},
@@ -200,8 +203,8 @@ func extractItems(feed *gofeed.Feed) []item {
 		}
 		seen[id] = true
 
-		link := strings.TrimSpace(entry.Link)
-		title := cmp.Or(strings.TrimSpace(entry.Title), link, id)
+		link := sanitizeTerminalText(strings.TrimSpace(entry.Link))
+		title := sanitizeTerminalText(cmp.Or(strings.TrimSpace(entry.Title), link, id))
 		items = append(items, item{
 			id:    id,
 			title: title,
@@ -209,6 +212,19 @@ func extractItems(feed *gofeed.Feed) []item {
 		})
 	}
 	return items
+}
+
+func sanitizeTerminalText(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r == '\t' || r == '\n' || r == '\r':
+			return ' '
+		case unicode.IsControl(r) || r == '\u2028' || r == '\u2029':
+			return -1
+		default:
+			return r
+		}
+	}, s)
 }
 
 func itemID(entry *gofeed.Item) string {
@@ -313,7 +329,7 @@ func readConfirmation(ctx context.Context, in io.Reader, out io.Writer) (bool, e
 			file: file,
 		}
 	}
-	line, err := bufio.NewReader(in).ReadString('\n')
+	line, err := readLineUnbuffered(in)
 	if canceled := ctx.Err(); canceled != nil {
 		fmt.Fprintln(out)
 		return false, canceled
@@ -326,6 +342,25 @@ func readConfirmation(ctx context.Context, in io.Reader, out io.Writer) (bool, e
 		return true, nil
 	default:
 		return false, nil
+	}
+}
+
+func readLineUnbuffered(r io.Reader) (string, error) {
+	var (
+		buf []byte
+		b   [1]byte
+	)
+	for {
+		n, err := r.Read(b[:])
+		if n > 0 {
+			buf = append(buf, b[0])
+			if b[0] == '\n' {
+				return string(buf), nil
+			}
+		}
+		if err != nil {
+			return string(buf), err
+		}
 	}
 }
 

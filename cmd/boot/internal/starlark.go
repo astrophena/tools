@@ -34,12 +34,22 @@ func TaskBuiltin(name string, fn func(*starlark.Thread, *starlark.Builtin, starl
 	})
 }
 
-// FileMode validates an integer Starlark file mode and returns its permission bits.
+// FileMode validates an integer Starlark file mode and returns its mode bits.
 func FileMode(name string, mode int) (os.FileMode, error) {
 	if mode < 0 || mode > 0o7777 {
 		return 0, fmt.Errorf("%s must be between 0o0000 and 0o7777", name)
 	}
-	return os.FileMode(mode).Perm(), nil
+	fm := os.FileMode(mode).Perm()
+	if mode&0o4000 != 0 {
+		fm |= os.ModeSetuid
+	}
+	if mode&0o2000 != 0 {
+		fm |= os.ModeSetgid
+	}
+	if mode&0o1000 != 0 {
+		fm |= os.ModeSticky
+	}
+	return fm, nil
 }
 
 // StringList converts a Starlark list to strings, omitting empty values.

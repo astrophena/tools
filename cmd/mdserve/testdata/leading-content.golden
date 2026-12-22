@@ -1,4 +1,4 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/static/css/app.css"><script type="module" src="/static/js/app.js"></script><title>## First section</title></head><body><main><p>An introduction before the headings.</p>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/static/css/app.css"><script type="module" src="/static/js/app.js"></script><title>First section</title></head><body><main><p>An introduction before the headings.</p>
 <h2 id="first-section">First section</h2>
 <nav aria-label="Table of contents"><details><summary>Table of contents</summary><ul><li><a href="#first-section">First section</a></li><li><a href="#second-section">Second section</a></li></ul></details></nav><p>First section text.</p>
 <h2 id="second-section">Second section</h2>

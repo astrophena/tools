@@ -5,18 +5,21 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/tls"
 	_ "embed"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptrace"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -37,6 +40,7 @@ const (
 	fetchConcurrencyLimit = 10
 	sendConcurrencyLimit  = 2
 	retryLimit            = 3
+	maxFeedBytes          = 20 << 20
 
 	maxRetryTime           = 5 * time.Minute
 	lookbackPeriod         = 14 * 24 * time.Hour // always_send_new_items window
@@ -55,9 +59,10 @@ type update struct {
 	acknowledgeOnly bool
 }
 
-type feedStatusResult struct {
-	notModified bool
-	retryIn     *time.Duration
+type feedRetry struct {
+	after       time.Duration
+	rateLimited bool
+	cause       error
 }
 
 type feedItemDecision struct {
@@ -66,7 +71,10 @@ type feedItemDecision struct {
 	skipReason stats.SkipReason
 }
 
-func (f *fetcher) fetch(ctx context.Context, fd *feed, enqueue func(*update)) (shouldRetry bool, retryIn time.Duration) {
+func (f *fetcher) fetch(ctx context.Context, fd *feed, enqueue func(*update)) *feedRetry {
+	if ctx.Err() != nil {
+		return nil
+	}
 	startTime := time.Now()
 
 	fdState, exists := f.feedState(fd.url)
@@ -75,24 +83,32 @@ func (f *fetcher) fetch(ctx context.Context, fd *feed, enqueue func(*update)) (s
 	}
 	if fdState.Disabled {
 		f.slog.Debug("skipping, feed is disabled", "feed", fd.url)
-		return false, 0
+		return nil
+	}
+
+	var etag, lastModified string
+	if len(fdState.PendingItems) == 0 {
+		etag, lastModified = fdState.ETag, fdState.LastModified
 	}
 
 	t := &timings{start: startTime}
-	req, err := newFeedRequest(ctx, fd, fdState.ETag, fdState.LastModified, t)
+	req, err := newFeedRequest(ctx, fd, etag, lastModified, t)
 	if err != nil {
 		f.handleFetchFailure(ctx, fd.url, err)
-		return false, 0
+		return nil
 	}
 
 	res, err := f.makeFeedRequest(req)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if isTransientError(err) {
 			f.slog.Warn("transient network error, retrying", "feed", fd.url, "error", err)
-			return true, 5 * time.Second
+			return &feedRetry{after: 5 * time.Second, cause: err}
 		}
 		f.handleFetchFailure(ctx, fd.url, err)
-		return false, 0
+		return nil
 	}
 	res.Body = &timingReadCloser{
 		ReadCloser: res.Body,
@@ -107,34 +123,57 @@ func (f *fetcher) fetch(ctx context.Context, fd *feed, enqueue func(*update)) (s
 		})
 	}()
 
-	status, err := f.handleFeedStatus(req, res, fd)
+	retry, err := f.handleFeedStatus(req, res, fd)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		f.handleFetchFailure(ctx, fd.url, err)
-		return false, 0
+		return nil
 	}
-	if status.notModified {
+	if res.StatusCode == http.StatusNotModified {
 		fdState.MarkNotModified(time.Now())
-		return false, 0
+		return nil
 	}
-	if status.retryIn != nil {
-		return true, *status.retryIn
+	if retry != nil {
+		return retry
 	}
 
-	parsedFeed, err := f.fp.Parse(res.Body)
+	feedBody, err := readFeedBody(res.Body)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		f.handleFetchFailure(ctx, fd.url, err)
+		return nil
+	}
+
+	parsedFeed, err := f.fp.Parse(bytes.NewReader(feedBody))
 	if err != nil {
 		f.stats.WriteAccess(func(s *stats.Run) {
 			s.ParseErrorCount++
 		})
 		f.handleFetchFailure(ctx, fd.url, err)
-		return false, 0
+		return nil
 	}
 
 	fdState.UpdateCacheHeaders(res.Header.Get("ETag"), res.Header.Get("Last-Modified"))
-	f.enqueueFeedItems(fd, fdState, exists, parsedFeed.Items, enqueue)
+	f.enqueueFeedItems(ctx, fd, fdState, exists, parsedFeed.Items, enqueue)
 	fdState.MarkFetchSuccess(time.Now())
 	f.markFetchSuccess(fd.url, len(parsedFeed.Items), startTime)
 
-	return false, 0
+	return nil
+}
+
+func readFeedBody(r io.Reader) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r, maxFeedBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(body) > maxFeedBytes {
+		return nil, fmt.Errorf("feed response exceeds %d bytes", maxFeedBytes)
+	}
+	return body, nil
 }
 
 func newFeedRequest(ctx context.Context, fd *feed, etag, lastModified string, t *timings) (*http.Request, error) {
@@ -158,7 +197,7 @@ func (f *fetcher) makeFeedRequest(req *http.Request) (*http.Response, error) {
 	if isSpecialFeed(req.URL.String()) {
 		return f.handleSpecialFeed(req)
 	}
-	return f.httpc.Do(req)
+	return f.feedHTTPClient.Do(req)
 }
 
 func (f *fetcher) logFeedResponse(ctx context.Context, fd *feed, res *http.Response, sample stats.RequestTimingSample) {
@@ -186,7 +225,7 @@ func (f *fetcher) logFeedResponse(ctx context.Context, fd *feed, res *http.Respo
 	f.slog.LogAttrs(ctx, slog.LevelDebug, "fetched feed", attrs...)
 }
 
-func (f *fetcher) handleFeedStatus(req *http.Request, res *http.Response, fd *feed) (feedStatusResult, error) {
+func (f *fetcher) handleFeedStatus(req *http.Request, res *http.Response, fd *feed) (*feedRetry, error) {
 	f.stats.WriteAccess(func(s *stats.Run) {
 		s.AddHTTPStatusClass(fd.url, res.StatusCode)
 		if res.StatusCode == http.StatusNotModified {
@@ -197,17 +236,18 @@ func (f *fetcher) handleFeedStatus(req *http.Request, res *http.Response, fd *fe
 	switch res.StatusCode {
 	case http.StatusNotModified:
 		f.slog.Debug("unmodified feed", "feed", fd.url)
-		return feedStatusResult{notModified: true}, nil
+		return nil, nil
 	case http.StatusOK:
-		return feedStatusResult{}, nil
+		return nil, nil
 	}
 
 	body, hasBody := readFeedErrorBody(res.Body)
+	statusErr := fmt.Errorf("want 200, got %d: %s", res.StatusCode, body)
 
 	if hasBody {
 		if d, found := retry.FromBody(req.URL.Host, body); found {
 			f.slog.Warn("rate-limited", "host", req.URL.Host, "feed", fd.url, "retry_in", d.String())
-			return feedStatusResult{retryIn: &d}, nil
+			return &feedRetry{after: d, rateLimited: true, cause: statusErr}, nil
 		}
 	}
 
@@ -215,17 +255,18 @@ func (f *fetcher) handleFeedStatus(req *http.Request, res *http.Response, fd *fe
 		if d, found := retry.After(res.Header.Get("Retry-After")); found {
 			if d <= maxRetryTime {
 				f.slog.Warn("rate-limited (Retry-After)", "feed", fd.url, "retry_in", d.String())
-				return feedStatusResult{retryIn: &d}, nil
+				return &feedRetry{after: d, rateLimited: true, cause: statusErr}, nil
 			}
 			f.slog.Warn("rate-limited (Retry-After), but wait time is too long", "feed", fd.url, "retry_in", d.String(), "max_retry_in", maxRetryTime.String())
+			return nil, statusErr
 		}
 	}
 
 	if res.StatusCode >= 500 && res.StatusCode < 600 {
-		return feedStatusResult{retryIn: new(5 * time.Second)}, nil
+		return &feedRetry{after: 5 * time.Second, cause: statusErr}, nil
 	}
 
-	return feedStatusResult{}, fmt.Errorf("want 200, got %d: %s", res.StatusCode, body)
+	return nil, statusErr
 }
 
 func isTransientError(err error) bool {
@@ -251,6 +292,7 @@ func readFeedErrorBody(r io.Reader) (body []byte, hasBody bool) {
 // Based on https://blainsmith.com/articles/httptrace-with-go/.
 
 type timings struct {
+	mu           sync.Mutex
 	start        time.Time
 	dnsStart     time.Time
 	dnsDone      time.Time
@@ -266,6 +308,8 @@ type timings struct {
 }
 
 func (t *timings) markDone(bodyComplete bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.done.IsZero() {
 		t.done = time.Now()
 	}
@@ -275,6 +319,8 @@ func (t *timings) markDone(bodyComplete bool) {
 }
 
 func (t *timings) statsSample() stats.RequestTimingSample {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	sample := stats.RequestTimingSample{
 		DNS:             durationPtr(t.dnsStart, t.dnsDone),
 		TCPConnect:      durationPtr(t.connectStart, t.connectDone),
@@ -299,16 +345,21 @@ func durationPtr(start, end time.Time) *time.Duration {
 }
 
 func newTrace(t *timings) *httptrace.ClientTrace {
+	set := func(dst *time.Time) {
+		t.mu.Lock()
+		*dst = time.Now()
+		t.mu.Unlock()
+	}
 	return &httptrace.ClientTrace{
-		DNSStart:             func(httptrace.DNSStartInfo) { t.dnsStart = time.Now() },
-		DNSDone:              func(httptrace.DNSDoneInfo) { t.dnsDone = time.Now() },
-		ConnectStart:         func(string, string) { t.connectStart = time.Now() },
-		ConnectDone:          func(string, string, error) { t.connectDone = time.Now() },
-		TLSHandshakeStart:    func() { t.tlsStart = time.Now() },
-		TLSHandshakeDone:     func(tls.ConnectionState, error) { t.tlsDone = time.Now() },
-		GotConn:              func(httptrace.GotConnInfo) { t.gotConn = time.Now() },
-		WroteRequest:         func(httptrace.WroteRequestInfo) { t.wroteRequest = time.Now() },
-		GotFirstResponseByte: func() { t.firstByte = time.Now() },
+		DNSStart:             func(httptrace.DNSStartInfo) { set(&t.dnsStart) },
+		DNSDone:              func(httptrace.DNSDoneInfo) { set(&t.dnsDone) },
+		ConnectStart:         func(string, string) { set(&t.connectStart) },
+		ConnectDone:          func(string, string, error) { set(&t.connectDone) },
+		TLSHandshakeStart:    func() { set(&t.tlsStart) },
+		TLSHandshakeDone:     func(tls.ConnectionState, error) { set(&t.tlsDone) },
+		GotConn:              func(httptrace.GotConnInfo) { set(&t.gotConn) },
+		WroteRequest:         func(httptrace.WroteRequestInfo) { set(&t.wroteRequest) },
+		GotFirstResponseByte: func() { set(&t.firstByte) },
 	}
 }
 
@@ -330,7 +381,7 @@ func (r *timingReadCloser) Close() error {
 	return r.ReadCloser.Close()
 }
 
-func (f *fetcher) enqueueFeedItems(fd *feed, st *state.Feed, exists bool, items []*gofeed.Item, enqueue func(*update)) {
+func (f *fetcher) enqueueFeedItems(ctx context.Context, fd *feed, st *state.Feed, exists bool, items []*gofeed.Item, enqueue func(*update)) {
 	var (
 		validItems []*gofeed.Item
 		dedupeKeys []string
@@ -355,9 +406,7 @@ func (f *fetcher) enqueueFeedItems(fd *feed, st *state.Feed, exists bool, items 
 	for _, feedItem := range items {
 		decision := decideFeedItem(now, fd, st, exists, seenItemsInitialized, feedItem)
 		if !decision.process {
-			if acknowledge != nil && decision.skipReason != stats.SkipSeen {
-				enqueueAck(cmp.Or(decision.markSeen, feedItem.GUID, feedItem.Link))
-			} else if decision.markSeen != "" {
+			if decision.markSeen != "" {
 				st.MarkSeen(decision.markSeen, now)
 			}
 			f.stats.WriteAccess(func(s *stats.Run) {
@@ -367,7 +416,7 @@ func (f *fetcher) enqueueFeedItems(fd *feed, st *state.Feed, exists bool, items 
 		}
 		st.MarkPending(decision.markSeen, now)
 
-		passes, err := f.feedItemPassesRules(fd, feedItem, itemToStarlark(feedItem))
+		passes, err := f.feedItemPassesRules(ctx, fd, feedItem, itemToStarlark(feedItem))
 		if err != nil {
 			enqueue(&update{feed: fd, preparation: err})
 			continue
@@ -463,8 +512,8 @@ func decideFeedItem(now time.Time, fd *feed, st *state.Feed, exists, seenItemsIn
 	return feedItemDecision{process: true, markSeen: guid}
 }
 
-func (f *fetcher) applyRule(rule *starlark.Function, item *gofeed.Item, starlarkVal starlark.Value) (bool, error) {
-	val, err := format.CallStarlarkFormatter(rule, starlarkVal, func(msg string) { f.slog.Info(msg) })
+func (f *fetcher) applyRule(ctx context.Context, rule *starlark.Function, item *gofeed.Item, starlarkVal starlark.Value) (bool, error) {
+	val, err := format.CallStarlarkFormatter(ctx, rule, starlarkVal, func(msg string) { f.slog.Info(msg) })
 	if err != nil {
 		return false, fmt.Errorf("applying rule for item %q: %w", item.Link, err)
 	}
@@ -480,14 +529,14 @@ var bmStripper = bluemonday.StrictPolicy()
 
 func itemToStarlark(item *gofeed.Item) starlark.Value {
 	cleaned := *item
-	cleaned.Content = bmStripper.Sanitize(cleaned.Content)
-	cleaned.Description = bmStripper.Sanitize(cleaned.Description)
+	cleaned.Content = html.UnescapeString(bmStripper.Sanitize(cleaned.Content))
+	cleaned.Description = html.UnescapeString(bmStripper.Sanitize(cleaned.Description))
 	return format.ItemToStarlark(&cleaned)
 }
 
-func (f *fetcher) feedItemPassesRules(fd *feed, feedItem *gofeed.Item, starlarkVal starlark.Value) (bool, error) {
+func (f *fetcher) feedItemPassesRules(ctx context.Context, fd *feed, feedItem *gofeed.Item, starlarkVal starlark.Value) (bool, error) {
 	if fd.blockRule != nil {
-		blocked, err := f.applyRule(fd.blockRule, feedItem, starlarkVal)
+		blocked, err := f.applyRule(ctx, fd.blockRule, feedItem, starlarkVal)
 		if err != nil {
 			return false, err
 		}
@@ -498,7 +547,7 @@ func (f *fetcher) feedItemPassesRules(fd *feed, feedItem *gofeed.Item, starlarkV
 	}
 
 	if fd.keepRule != nil {
-		keep, err := f.applyRule(fd.keepRule, feedItem, starlarkVal)
+		keep, err := f.applyRule(ctx, fd.keepRule, feedItem, starlarkVal)
 		if err != nil {
 			return false, err
 		}
@@ -537,7 +586,7 @@ func (f *fetcher) sendUpdate(ctx context.Context, u *update) error {
 		return nil
 	}
 
-	rendered, err := f.buildUpdateMessage(u)
+	rendered, err := f.buildUpdateMessage(ctx, u)
 	if err != nil {
 		f.stats.WriteAccess(func(s *stats.Run) {
 			s.MessagesFormattingFailed++
@@ -586,7 +635,7 @@ func (f *fetcher) sendUpdate(ctx context.Context, u *update) error {
 	return nil
 }
 
-func (f *fetcher) buildUpdateMessage(u *update) (format.Rendered, error) {
+func (f *fetcher) buildUpdateMessage(ctx context.Context, u *update) (format.Rendered, error) {
 	fmtUpdate := format.Update{
 		Feed: format.Feed{
 			URL:    u.feed.url,
@@ -601,7 +650,7 @@ func (f *fetcher) buildUpdateMessage(u *update) (format.Rendered, error) {
 		return format.DefaultUpdateMessage(fmtUpdate, defaultTitle, messageTemplate), nil
 	}
 
-	val, err := format.CallStarlarkFormatter(u.feed.format, items, func(msg string) { f.slog.Info(msg) })
+	val, err := format.CallStarlarkFormatter(ctx, u.feed.format, items, func(msg string) { f.slog.Info(msg) })
 	if err != nil {
 		return format.Rendered{}, fmt.Errorf("formatting update for feed %q: %w", u.feed.url, err)
 	}
@@ -625,11 +674,21 @@ func (f *fetcher) buildUpdateMessage(u *update) (format.Rendered, error) {
 }
 
 func (f *fetcher) errNotify(ctx context.Context, err error) error {
+	if f.dry {
+		return nil
+	}
 	tmpl := cmp.Or(f.errorTemplate, defaultErrorTemplate)
+	errMsg := strings.ReplaceAll(err.Error(), "```", "``\u200b`")
+	text := tmpl + "\n\n" + errMsg
+	if strings.Contains(tmpl, "%v") {
+		text = strings.Replace(tmpl, "%v", errMsg, 1)
+	} else if strings.Contains(tmpl, "%s") {
+		text = strings.Replace(tmpl, "%s", errMsg, 1)
+	}
 	_, sendErr := f.sender.Send(ctx, tgbot.Message{
 		ChatID:             f.chatID,
 		ThreadID:           f.errorThreadID,
-		Text:               fmt.Sprintf(tmpl, err),
+		Text:               text,
 		DisableLinkPreview: true,
 	})
 	return sendErr
@@ -647,7 +706,7 @@ func (f *fetcher) handleFetchFailure(ctx context.Context, url string, err error)
 
 	f.slog.Debug("fetch failed", "feed", url, "error", err)
 
-	if disabled {
+	if disabled && !f.dry {
 		notifyErr := disabledFeedError(url, st.ErrorCount, err)
 		if sendErr := f.errNotify(ctx, notifyErr); sendErr != nil {
 			f.slog.Warn("failed to send error notification", "error", sendErr)

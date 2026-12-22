@@ -5,10 +5,11 @@
 package kvcache
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
+	"strconv"
 
 	"go.astrophena.name/tools/internal/cache"
 
@@ -68,18 +69,34 @@ func (m *module) set(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tupl
 	return starlark.None, m.store.Set(key, data)
 }
 
-// Tuples and structs carry a tag so they survive a JSON round trip.
-const typeKey = "__starlark_type__"
+// Tuples, structs, and escaped dicts carry a tag so they survive a JSON round trip.
+const (
+	typeKey  = "__starlark_type__"
+	maxDepth = 64
+)
 
 func starlarkToJSON(v starlark.Value) ([]byte, error) {
-	value, err := toJSONValue(v)
+	value, err := toJSONValue(v, make(map[starlark.Value]bool), 0)
 	if err != nil {
 		return nil, err
 	}
 	return json.Marshal(value)
 }
 
-func toJSONValue(v starlark.Value) (any, error) {
+func toJSONValue(v starlark.Value, active map[starlark.Value]bool, depth int) (any, error) {
+	if depth > maxDepth {
+		return nil, errors.New("value exceeds maximum nesting depth")
+	}
+	// Track pointer-backed containers by identity. Tuples are not comparable.
+	switch v.(type) {
+	case *starlark.List, *starlark.Dict, *starlarkstruct.Struct:
+		if active[v] {
+			return nil, fmt.Errorf("cannot encode cyclic %s", v.Type())
+		}
+		active[v] = true
+		defer delete(active, v)
+	}
+
 	switch v := v.(type) {
 	case starlark.NoneType:
 		return nil, nil
@@ -95,20 +112,26 @@ func toJSONValue(v starlark.Value) (any, error) {
 		return float64(v), nil
 	case starlark.String:
 		return v.GoString(), nil
-	case *starlark.List, starlark.Tuple:
-		items := v.(starlark.Indexable)
-		list := make([]any, items.Len())
+	case *starlark.List:
+		list := make([]any, v.Len())
 		for i := range list {
-			value, err := toJSONValue(items.Index(i))
+			value, err := toJSONValue(v.Index(i), active, depth+1)
 			if err != nil {
 				return nil, err
 			}
 			list[i] = value
 		}
-		if _, tuple := v.(starlark.Tuple); tuple {
-			return map[string]any{typeKey: "tuple", "values": list}, nil
-		}
 		return list, nil
+	case starlark.Tuple:
+		list := make([]any, len(v))
+		for i := range list {
+			value, err := toJSONValue(v[i], active, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			list[i] = value
+		}
+		return map[string]any{typeKey: "tuple", "values": list}, nil
 	case *starlark.Dict:
 		dict := make(map[string]any, v.Len())
 		for _, item := range v.Items() {
@@ -116,11 +139,14 @@ func toJSONValue(v starlark.Value) (any, error) {
 			if !ok {
 				return nil, fmt.Errorf("dict key is not a string: %s", item[0].Type())
 			}
-			value, err := toJSONValue(item[1])
+			value, err := toJSONValue(item[1], active, depth+1)
 			if err != nil {
 				return nil, err
 			}
 			dict[key] = value
+		}
+		if _, reserved := dict[typeKey]; reserved {
+			return map[string]any{typeKey: "dict", "values": dict}, nil
 		}
 		return dict, nil
 	case *starlarkstruct.Struct:
@@ -131,7 +157,7 @@ func toJSONValue(v starlark.Value) (any, error) {
 			if err != nil {
 				return nil, err
 			}
-			value, err := toJSONValue(attr)
+			value, err := toJSONValue(attr, active, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -144,8 +170,10 @@ func toJSONValue(v starlark.Value) (any, error) {
 }
 
 func jsonToStarlark(data []byte) (starlark.Value, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
 	var v any
-	if err := json.Unmarshal(data, &v); err != nil {
+	if err := dec.Decode(&v); err != nil {
 		return nil, err
 	}
 	return fromJSONValue(v)
@@ -157,11 +185,15 @@ func fromJSONValue(v any) (starlark.Value, error) {
 		return starlark.None, nil
 	case bool:
 		return starlark.Bool(v), nil
-	case float64:
-		if v >= math.MinInt64 && v < -float64(math.MinInt64) && v == math.Trunc(v) {
-			return starlark.MakeInt64(int64(v)), nil
+	case json.Number:
+		if i, err := strconv.ParseInt(string(v), 10, 64); err == nil {
+			return starlark.MakeInt64(i), nil
 		}
-		return starlark.Float(v), nil
+		f, err := strconv.ParseFloat(string(v), 64)
+		if err != nil {
+			return nil, err
+		}
+		return starlark.Float(f), nil
 	case string:
 		return starlark.String(v), nil
 	case []any:
@@ -191,6 +223,12 @@ func fromJSONArray(values []any) ([]starlark.Value, error) {
 
 func fromJSONObject(obj map[string]any) (starlark.Value, error) {
 	switch obj[typeKey] {
+	case "dict":
+		entries, ok := obj["values"].(map[string]any)
+		if !ok {
+			return nil, errors.New("invalid dict format")
+		}
+		return fromJSONDict(entries)
 	case "tuple":
 		items, ok := obj["values"].([]any)
 		if !ok {
@@ -216,14 +254,18 @@ func fromJSONObject(obj map[string]any) (starlark.Value, error) {
 		}
 		return starlarkstruct.FromStringDict(starlark.String("struct"), dict), nil
 	default:
-		dict := starlark.NewDict(len(obj))
-		for key, item := range obj {
-			value, err := fromJSONValue(item)
-			if err != nil {
-				return nil, err
-			}
-			_ = dict.SetKey(starlark.String(key), value)
-		}
-		return dict, nil
+		return fromJSONDict(obj)
 	}
+}
+
+func fromJSONDict(entries map[string]any) (*starlark.Dict, error) {
+	dict := starlark.NewDict(len(entries))
+	for key, item := range entries {
+		value, err := fromJSONValue(item)
+		if err != nil {
+			return nil, err
+		}
+		_ = dict.SetKey(starlark.String(key), value)
+	}
+	return dict, nil
 }

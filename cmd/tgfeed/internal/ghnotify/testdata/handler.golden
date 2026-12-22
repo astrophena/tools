@@ -5,7 +5,7 @@
   "feed_url": "",
   "items": [
     {
-      "id": "20665040334",
+      "id": "20665040334:2025-11-24T13:35:13Z",
       "url": "https://github.com/astrophena/base/pull/76",
       "title": "astrophena/base: go.mod: bump golang.org/x/term from 0.36.0 to 0.37.0",
       "content_text": "go.mod: bump golang.org/x/term from 0.36.0 to 0.37.0 (subscribed)",
@@ -13,7 +13,7 @@
       "external_url": "https://github.com/astrophena/base"
     },
     {
-      "id": "20665020813",
+      "id": "20665020813:2025-11-24T13:36:45Z",
       "url": "https://github.com/astrophena/base/pull/75",
       "title": "astrophena/base: .github: Bump actions/checkout from 5 to 6",
       "content_text": ".github: Bump actions/checkout from 5 to 6 (subscribed)",
@@ -21,7 +21,7 @@
       "external_url": "https://github.com/astrophena/base"
     },
     {
-      "id": "20573835012",
+      "id": "20573835012:2025-11-20T21:15:37Z",
       "url": "https://github.com/astrophena/tsid/pull/48",
       "title": "astrophena/tsid: go.mod: bump golang.org/x/crypto from 0.43.0 to 0.45.0",
       "content_text": "go.mod: bump golang.org/x/crypto from 0.43.0 to 0.45.0 (comment)",
@@ -29,7 +29,7 @@
       "external_url": "https://github.com/astrophena/tsid"
     },
     {
-      "id": "20573675833",
+      "id": "20573675833:2025-11-20T21:11:42Z",
       "url": "https://github.com/astrophena/tools/pull/204",
       "title": "astrophena/tools: go.mod: bump golang.org/x/crypto from 0.41.0 to 0.45.0 in the go_modules group across 1 directory",
       "content_text": "go.mod: bump golang.org/x/crypto from 0.41.0 to 0.45.0 in the go_modules group across 1 directory (subscribed)",

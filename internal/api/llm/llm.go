@@ -9,12 +9,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"go.astrophena.name/base/request"
 	"go.astrophena.name/base/version"
 )
+
+const maxResponseBytes = 10 << 20
 
 // Client sends requests to a Responses API gateway.
 type Client struct {
@@ -25,6 +29,7 @@ type Client struct {
 	// HTTPClient defaults to [request.DefaultClient].
 	HTTPClient *http.Client
 	// Scrubber redacts sensitive text from request errors.
+	// When nil and APIKey is set, APIKey is redacted automatically.
 	Scrubber *strings.Replacer
 }
 
@@ -50,8 +55,13 @@ type ResponseParams struct {
 
 // Response is a subset of the OpenAI Responses API response.
 type Response struct {
+	Status     string `json:"status"`
 	OutputText string `json:"output_text"`
-	Usage      struct {
+	Error      *struct {
+		Code    string `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+	Usage struct {
 		InputTokens  int64 `json:"input_tokens"`
 		OutputTokens int64 `json:"output_tokens"`
 	} `json:"usage"`
@@ -63,8 +73,9 @@ type responseOutputItem struct {
 }
 
 type responseOutputContent struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type    string `json:"type"`
+	Text    string `json:"text"`
+	Refusal string `json:"refusal"`
 }
 
 // UnmarshalJSON decodes the response and derives OutputText from the output
@@ -92,10 +103,12 @@ func outputText(items []responseOutputItem) string {
 			continue
 		}
 		for _, content := range output.Content {
-			if content.Type != "" && content.Type != "output_text" {
-				continue
+			switch content.Type {
+			case "", "output_text":
+				b.WriteString(content.Text)
+			case "refusal":
+				b.WriteString(content.Refusal)
 			}
-			b.WriteString(content.Text)
 		}
 	}
 	return b.String()
@@ -113,15 +126,40 @@ func (c *Client) CreateResponse(ctx context.Context, params ResponseParams) (*Re
 		return nil, errors.New("model shouldn't be empty")
 	}
 
-	return request.Make[*Response](ctx, request.Params{
+	u, err := url.Parse(c.APIURL)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return nil, fmt.Errorf("invalid APIURL %q", c.APIURL)
+	}
+	endpoint := u.JoinPath("responses")
+
+	scrubber := c.Scrubber
+	if scrubber == nil {
+		scrubber = strings.NewReplacer(c.APIKey, "[EXPUNGED]")
+	}
+
+	resp, err := request.Make[*Response](ctx, request.Params{
 		Method: http.MethodPost,
-		URL:    strings.TrimRight(c.APIURL, "/") + "/responses",
+		URL:    endpoint.String(),
 		Headers: map[string]string{
 			"Authorization": "Bearer " + c.APIKey,
 			"User-Agent":    version.UserAgent(),
 		},
-		Body:       params,
-		HTTPClient: c.HTTPClient,
-		Scrubber:   c.Scrubber,
+		Body:             params,
+		HTTPClient:       c.HTTPClient,
+		Scrubber:         scrubber,
+		MaxResponseBytes: maxResponseBytes,
 	})
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, errors.New("empty LLM response")
+	}
+	if resp.Error != nil && resp.Error.Message != "" {
+		return nil, fmt.Errorf("LLM response error: %s", resp.Error.Message)
+	}
+	if resp.Status == "failed" {
+		return nil, errors.New("LLM response failed")
+	}
+	return resp, nil
 }

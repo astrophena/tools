@@ -1,0 +1,9 @@
+-- BOOT.star --
+def write():
+    fs.file("link", "one")
+    fs.template("other-link", "{{value}}", {"value": "two"})
+task(id="write", name="Write", run=write)
+-- link.target --
+original
+-- other-link.target --
+original

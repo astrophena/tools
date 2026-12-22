@@ -281,13 +281,14 @@ func (r *Run) AddHTTPStatusClass(url string, statusCode int) {
 
 // ClassifyFailure increments failure counters based on error type.
 func (r *Run) ClassifyFailure(url string, err error) {
-	r.FeedStats(url).LastStatusClass = 0
 	if netErr, ok := errors.AsType[net.Error](err); ok {
+		r.FeedStats(url).LastStatusClass = 0
 		r.NetworkErrorCount++
 		if netErr.Timeout() {
 			r.TimeoutCount++
 		}
 	} else if errors.Is(err, context.DeadlineExceeded) {
+		r.FeedStats(url).LastStatusClass = 0
 		r.TimeoutCount++
 		r.NetworkErrorCount++
 	}

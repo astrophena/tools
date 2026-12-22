@@ -8,18 +8,20 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io/fs"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
-	_ "github.com/tailscale/sqlite"
+	"github.com/tailscale/sqlite"
 )
 
 const (
@@ -280,15 +282,13 @@ func (s *Store) open(ctx context.Context) (*sql.DB, error) {
 	if s.db != nil {
 		return s.db, nil
 	}
+	if s.readOnly && !s.memdb {
+		if _, err := os.Stat(s.path); err != nil {
+			return nil, fmt.Errorf("stat SQLite %q: %w", s.path, err)
+		}
+	}
 
-	sep := "?"
-	if strings.Contains(s.uri, "?") {
-		sep = "&"
-	}
-	db, err := sql.Open("sqlite3", s.uri+sep+"_pragma=busy_timeout(5000)")
-	if err != nil {
-		return nil, fmt.Errorf("open SQLite %q: %w", s.path, err)
-	}
+	db := sql.OpenDB(sqlite.Connector(s.uri, s.initConn, nil))
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	if err := db.PingContext(ctx); err != nil {
@@ -297,6 +297,24 @@ func (s *Store) open(ctx context.Context) (*sql.DB, error) {
 	}
 	s.db = db
 	return db, nil
+}
+
+func (s *Store) initConn(_ context.Context, conn driver.ConnPrepareContext) error {
+	sqlconn, ok := conn.(sqlite.SQLConn)
+	if !ok {
+		return fmt.Errorf("unexpected SQLite connection type %T", conn)
+	}
+	pragmas := []string{
+		"PRAGMA busy_timeout = 5000;",
+		"PRAGMA temp_store = MEMORY;",
+		"PRAGMA foreign_keys = ON;",
+	}
+	if s.readOnly {
+		pragmas = append(pragmas, "PRAGMA query_only = ON;")
+	} else if !s.memdb {
+		pragmas = append(pragmas, "PRAGMA journal_mode = WAL;", "PRAGMA synchronous = NORMAL;")
+	}
+	return sqlite.ExecScript(sqlconn, strings.Join(pragmas, "\n"))
 }
 
 func (s *Store) applyMigrations(ctx context.Context, db *sql.DB) error {
@@ -317,25 +335,36 @@ func (s *Store) applyMigrations(ctx context.Context, db *sql.DB) error {
 		if err != nil {
 			return fmt.Errorf("read stats migration %q: %w", path, err)
 		}
-		if err := execScript(ctx, db, string(sqlBytes)); err != nil {
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin stats migration %q: %w", path, err)
+		}
+		if err := execScript(ctx, tx, string(sqlBytes)); err != nil {
+			_ = tx.Rollback()
 			return fmt.Errorf("apply stats migration %q: %w", path, err)
 		}
-		if _, err := db.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d;", target)); err != nil {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d;", target)); err != nil {
+			_ = tx.Rollback()
 			return fmt.Errorf("set stats schema version %d: %w", target, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit stats migration %q: %w", path, err)
 		}
 	}
 	return nil
 }
 
-func sqliteFileURI(path string) string { return "file:" + filepath.ToSlash(path) }
+func sqliteFileURI(path string) string {
+	return (&url.URL{Scheme: "file", OmitHost: true, Path: filepath.ToSlash(path)}).String()
+}
 
-func execScript(ctx context.Context, db *sql.DB, script string) error {
+func execScript(ctx context.Context, tx *sql.Tx, script string) error {
 	for stmt := range strings.SplitSeq(script, ";") {
 		stmt = strings.TrimSpace(stmt)
 		if stmt == "" {
 			continue
 		}
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
 			return err
 		}
 	}

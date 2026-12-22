@@ -113,6 +113,14 @@ func TestServe(t *testing.T) {
 			wantStatus: http.StatusOK,
 			wantInBody: "foobar",
 		},
+		"dot_path_serves_index": {
+			files: map[string]string{
+				"index.md": "Hello from index!",
+			},
+			path:       "/.",
+			wantStatus: http.StatusOK,
+			wantInBody: "<p>Hello from index!</p>",
+		},
 		"returns_500_when_fails_to_read": {
 			path:       "/hello",
 			wantStatus: http.StatusInternalServerError,

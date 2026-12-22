@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"go.astrophena.name/tools/internal/api/llm"
@@ -16,6 +17,8 @@ import (
 	"go.starlark.net/starlark"
 	"go.starlark.net/starlarkstruct"
 )
+
+const maxImageBytes = 20 << 20
 
 // Module returns the llm Starlark module.
 // Usage tracking is disabled if usagePath is empty or the usage file cannot be opened.
@@ -79,19 +82,27 @@ func (m *module) generate(thread *starlark.Thread, b *starlark.Builtin, args sta
 		if !ok {
 			return nil, fmt.Errorf("%s: in contents[%d] content must be a string", b.Name(), i)
 		}
+		normalizedRole := normalizeRole(string(role))
 		messages = append(messages, llm.Message{
-			Role: string(role),
+			Role: normalizedRole,
 			Content: []llm.ContentPart{
 				{
-					Type: contentPartType(string(role)),
+					Type: contentPartType(normalizedRole),
 					Text: string(content),
 				},
 			},
 		})
 	}
 	if image.Len() > 0 {
+		if image.Len() > maxImageBytes {
+			return nil, fmt.Errorf("%s: image exceeds %d bytes", b.Name(), maxImageBytes)
+		}
 		data := []byte(image)
-		imageURL := "data:" + http.DetectContentType(data) + ";base64," + base64.StdEncoding.EncodeToString(data)
+		mimeType := http.DetectContentType(data)
+		if !strings.HasPrefix(mimeType, "image/") {
+			return nil, fmt.Errorf("%s: image has unsupported content type %q", b.Name(), mimeType)
+		}
+		imageURL := "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data)
 		messages = append(messages, llm.Message{
 			Role: "user",
 			Content: []llm.ContentPart{
@@ -120,13 +131,18 @@ func (m *module) generate(thread *starlark.Thread, b *starlark.Builtin, args sta
 	return starlark.String(resp.OutputText), nil
 }
 
-func contentPartType(role string) string {
-	switch role {
-	case "assistant", "model":
-		return "output_text"
-	default:
-		return "input_text"
+func normalizeRole(role string) string {
+	if role == "model" {
+		return "assistant"
 	}
+	return role
+}
+
+func contentPartType(role string) string {
+	if role == "assistant" {
+		return "output_text"
+	}
+	return "input_text"
 }
 
 func (m *module) usage(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
@@ -137,10 +153,10 @@ func (m *module) usage(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tu
 	if err := starlark.UnpackArgs(b.Name(), args, kwargs, "key", &key, "date?", &date); err != nil {
 		return nil, err
 	}
-	if m.store == nil {
-		return starlarkstruct.FromStringDict(starlark.String("usage"), starlark.StringDict{}), nil
+	var u usageStats
+	if m.store != nil {
+		u = m.store.get(key, date)
 	}
-	u := m.store.get(key, date)
 	return starlarkstruct.FromStringDict(starlark.String("usage"), starlark.StringDict{
 		"input_tokens":  starlark.MakeInt64(u.InputTokens),
 		"output_tokens": starlark.MakeInt64(u.OutputTokens),

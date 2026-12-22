@@ -15,9 +15,6 @@ WatchdogSignal=SIGKILL
 # Path to the tgfeed binary.
 ExecStart=/srv/tgfeed/current/bin/tgfeed admin
 
-# Managed by Ansible, see https://github.com/astrophena/infra?tab=readme-ov-file#managed-services.
-EnvironmentFile=/etc/tgfeed/secrets.env
-
 # Set the admin socket path.
 Environment=ADMIN_ADDR=sd-socket:tgfeed-admin.socket
 
@@ -27,6 +24,7 @@ DynamicUser=yes
 
 # Allocate directory for tgfeed's state.
 StateDirectory=tgfeed
+StateDirectoryMode=0700
 
 #
 # Sandboxing and Hardening
@@ -49,8 +47,6 @@ PrivateDevices=yes
 
 # Explicitly allow read-only access to files required for DNS resolution and TLS validation.
 ReadOnlyPaths=/etc/resolv.conf /etc/ssl/certs/
-# Enforce read-only access to tgfeed stats database for admin mode.
-ReadOnlyPaths=%S/tgfeed/stats.sqlite3 %S/tgfeed/stats.sqlite3-wal %S/tgfeed/stats.sqlite3-shm
 
 # Make common, non-essential directories completely inaccessible.
 InaccessiblePaths=/boot /mnt /opt /root
@@ -77,6 +73,10 @@ ProtectClock=yes
 MemoryDenyWriteExecute=yes
 # Remove access to legacy SysV IPC.
 RemoveIPC=yes
+UMask=0077
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
 # Filter dangerous system calls. This denylist blocks groups of syscalls
 # not needed by the service.

@@ -6,6 +6,7 @@
 package go2star
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"reflect"
@@ -16,27 +17,63 @@ import (
 	"go.starlark.net/starlark"
 )
 
+const maxDepth = 64
+
+var timeType = reflect.TypeFor[time.Time]()
+
+type visitKey struct {
+	ptr    uintptr
+	typ    reflect.Type
+	length int // slices sharing the same start may contain different elements
+}
+
 // To converts Go booleans, strings, numbers, times, slices, maps, and structs
-// to Starlark values. It follows pointers and converts nil to None. Integral
-// floats in the int64 range become Starlark integers.
+// to Starlark values.
+// It passes through existing [starlark.Value] values, follows pointers,
+// and converts nil to None.
+// Integral floats in the int64 range become Starlark integers.
 //
-// Structs become dictionaries of exported fields. The starlark tag takes
-// precedence over the json tag and the Go field name.
+// Structs become dictionaries of exported fields.
+// The starlark tag takes precedence over the json tag and the Go field name.
+// Fields tagged with "-" are skipped.
 func To(val any) (starlark.Value, error) {
-	switch v := val.(type) {
-	case nil:
-		return starlark.None, nil
-	case time.Time:
-		return starlarktime.Time(v), nil
+	return to(val, make(map[visitKey]bool), 0)
+}
+
+func to(val any, seen map[visitKey]bool, depth int) (starlark.Value, error) {
+	if depth > maxDepth {
+		return nil, errors.New("value exceeds maximum nesting depth")
 	}
 
 	rv := reflect.ValueOf(val)
+	if !rv.IsValid() || (rv.Kind() == reflect.Pointer && rv.IsNil()) {
+		return starlark.None, nil
+	}
+	if v, ok := val.(starlark.Value); ok {
+		return v, nil
+	}
+
+	// Track only the active conversion path, not all previously seen values.
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Map, reflect.Slice:
+		key := visitKey{ptr: rv.Pointer(), typ: rv.Type()}
+		if rv.Kind() == reflect.Slice {
+			key.length = rv.Len()
+		}
+		if seen[key] {
+			kind := rv.Kind().String()
+			if rv.Kind() == reflect.Pointer {
+				kind = "value"
+			}
+			return nil, fmt.Errorf("cannot convert cyclic %s of type %T", kind, val)
+		}
+		seen[key] = true
+		defer delete(seen, key)
+	}
+
 	switch rv.Kind() {
 	case reflect.Pointer:
-		if rv.IsNil() {
-			return starlark.None, nil
-		}
-		return To(rv.Elem().Interface())
+		return to(rv.Elem().Interface(), seen, depth+1)
 	case reflect.Bool:
 		return starlark.Bool(rv.Bool()), nil
 	case reflect.String:
@@ -54,7 +91,7 @@ func To(val any) (starlark.Value, error) {
 	case reflect.Slice:
 		list := make([]starlark.Value, rv.Len())
 		for i := range rv.Len() {
-			conv, err := To(rv.Index(i).Interface())
+			conv, err := to(rv.Index(i).Interface(), seen, depth+1)
 			if err != nil {
 				return nil, err
 			}
@@ -62,15 +99,18 @@ func To(val any) (starlark.Value, error) {
 		}
 		return starlark.NewList(list), nil
 	case reflect.Map:
-		return mapToDict(rv)
+		return mapToDict(rv, seen, depth)
 	case reflect.Struct:
-		return structToDict(rv)
+		if rv.Type().ConvertibleTo(timeType) {
+			return starlarktime.Time(rv.Convert(timeType).Interface().(time.Time)), nil
+		}
+		return structToDict(rv, seen, depth)
 	default:
 		return nil, fmt.Errorf("unsupported Go type: %T", val)
 	}
 }
 
-func structToDict(rv reflect.Value) (starlark.Value, error) {
+func structToDict(rv reflect.Value, seen map[visitKey]bool, depth int) (starlark.Value, error) {
 	dict := starlark.NewDict(rv.NumField())
 	t := rv.Type()
 
@@ -80,14 +120,12 @@ func structToDict(rv reflect.Value) (starlark.Value, error) {
 			continue
 		}
 
-		fieldName := field.Name
-		if name, ok := field.Tag.Lookup("starlark"); ok {
-			fieldName = name
-		} else if name, ok := field.Tag.Lookup("json"); ok {
-			fieldName = strings.TrimSuffix(name, ",omitempty")
+		fieldName, skip := structFieldName(field)
+		if skip {
+			continue
 		}
 
-		value, err := To(rv.Field(i).Interface())
+		value, err := to(rv.Field(i).Interface(), seen, depth+1)
 		if err != nil {
 			return nil, fmt.Errorf("convert field %q: %w", fieldName, err)
 		}
@@ -97,21 +135,39 @@ func structToDict(rv reflect.Value) (starlark.Value, error) {
 	return dict, nil
 }
 
+func structFieldName(field reflect.StructField) (name string, skip bool) {
+	for _, key := range []string{"starlark", "json"} {
+		tag, ok := field.Tag.Lookup(key)
+		if !ok {
+			continue
+		}
+		if tag == "-" {
+			return "", true
+		}
+		tagName, _, _ := strings.Cut(tag, ",")
+		if tagName != "" {
+			return tagName, false
+		}
+		return field.Name, false
+	}
+	return field.Name, false
+}
+
 func canBeInt(f float64) bool {
 	// The upper bound is exclusive because float64 rounds MaxInt64 up to 2⁶³.
 	return f >= math.MinInt64 && f < -float64(math.MinInt64) && f == math.Trunc(f)
 }
 
-func mapToDict(rv reflect.Value) (starlark.Value, error) {
+func mapToDict(rv reflect.Value, seen map[visitKey]bool, depth int) (starlark.Value, error) {
 	dict := starlark.NewDict(rv.Len())
 	iter := rv.MapRange()
 	for iter.Next() {
-		key, err := To(iter.Key().Interface())
+		key, err := to(iter.Key().Interface(), seen, depth+1)
 		if err != nil {
 			return nil, fmt.Errorf("convert map key: %w", err)
 		}
 
-		val, err := To(iter.Value().Interface())
+		val, err := to(iter.Value().Interface(), seen, depth+1)
 		if err != nil {
 			return nil, fmt.Errorf("convert map value: %w", err)
 		}

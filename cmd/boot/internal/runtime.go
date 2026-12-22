@@ -28,13 +28,13 @@ type Runtime struct {
 // ResolveSource resolves a path from the recipe. Relative paths and paths
 // beginning with // are rooted at Runtime.Root.
 func (r *Runtime) ResolveSource(path string) string {
-	path = os.ExpandEnv(path)
+	path = os.Expand(path, r.EnvValue)
 	return r.resolvePath(strings.TrimPrefix(path, "//"))
 }
 
 // ResolveTarget resolves a host path. Relative paths are rooted at Runtime.Root.
 func (r *Runtime) ResolveTarget(path string) string {
-	return r.resolvePath(os.ExpandEnv(path))
+	return r.resolvePath(os.Expand(path, r.EnvValue))
 }
 
 func (r *Runtime) resolvePath(path string) string {
@@ -104,10 +104,10 @@ func (r *Runtime) NeedsSudo() bool {
 	return true
 }
 
-// SudoArgv prefixes argv with sudo when the process needs elevated privileges.
+// SudoArgv prefixes argv with non-interactive sudo when the process needs elevated privileges.
 func (r *Runtime) SudoArgv(argv ...string) []string {
 	if r.NeedsSudo() {
-		return append([]string{"sudo"}, argv...)
+		return append([]string{"sudo", "-n", "--"}, argv...)
 	}
 	return argv
 }

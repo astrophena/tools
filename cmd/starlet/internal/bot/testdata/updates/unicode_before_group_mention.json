@@ -1,0 +1,10 @@
+{
+  "message": {
+    "message_id": 2,
+    "chat": {
+      "id": -100123,
+      "type": "supergroup"
+    },
+    "text": "K @TestBot @TESTBOT"
+  }
+}

@@ -27,10 +27,9 @@ type entry struct {
 }
 
 func evictPeriodically(ctx context.Context, ttl time.Duration, evict func()) {
-	if ctx.Err() != nil {
+	if ttl <= 0 || ctx.Err() != nil {
 		return
 	}
-	// Keep short or nonpositive TTLs from spinning the cleanup loop.
 	interval := min(max(ttl/2, time.Millisecond), 24*time.Hour)
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()

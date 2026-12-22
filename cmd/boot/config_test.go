@@ -70,7 +70,7 @@ func TestConfig(t *testing.T) {
 				home  = t.TempDir()
 			)
 
-			writeRecipe(t, root)
+			extractRecipe(t, root, "testdata/dotfiles.txtar")
 			if tc.setup != nil {
 				tc.setup(t, root, other)
 			}

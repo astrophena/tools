@@ -17,6 +17,7 @@ package interpreter
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -39,26 +40,48 @@ func FSLoader(fsys fs.FS) Loader {
 	}
 }
 
+const maxModuleSize = 16 << 20
+
 // FileSystemLoader loads files relative to root.
 func FileSystemLoader(root string) Loader {
-	root, err := filepath.Abs(root)
-	if err != nil {
-		panic(err)
-	}
+	absRoot, absErr := filepath.Abs(root)
 	return func(path string) (starlark.StringDict, string, error) {
-		abs := filepath.Join(root, filepath.FromSlash(path))
-		rel, err := filepath.Rel(root, abs)
+		if absErr != nil {
+			return nil, "", absErr
+		}
+		relPath := filepath.FromSlash(path)
+		abs := filepath.Join(absRoot, relPath)
+		rel, err := filepath.Rel(absRoot, abs)
 		if err != nil {
 			return nil, "", fmt.Errorf("failed to calculate relative path: %w", err)
 		}
 		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 			return nil, "", errors.New("outside the package root")
 		}
-		body, err := os.ReadFile(abs)
+
+		dir, err := os.OpenRoot(absRoot)
+		if err != nil {
+			return nil, "", err
+		}
+		defer dir.Close()
+
+		f, err := dir.Open(rel)
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, "", ErrNoModule
 		}
-		return nil, string(body), err
+		if err != nil {
+			return nil, "", err
+		}
+		defer f.Close()
+
+		body, err := io.ReadAll(io.LimitReader(f, maxModuleSize+1))
+		if err != nil {
+			return nil, "", err
+		}
+		if len(body) > maxModuleSize {
+			return nil, "", fmt.Errorf("module %q exceeds %d bytes", path, maxModuleSize)
+		}
+		return nil, string(body), nil
 	}
 }
 

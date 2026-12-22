@@ -32,8 +32,9 @@ directory.
 - `fs.dir(path)` creates a directory if it does not exist.
 - `fs.symlink(source, target, backup=False)` links `target` to `source`. With
   `backup=True`, it renames an existing target before replacing it.
-- `fs.file(path, content, mode=0o644)` writes a file with the given content and
-  mode.
+- `fs.file(path, content, mode=0o644)` writes a file with the given content and mode.
+  Both file writers follow an existing destination symlink.
+  They report an error for a dangling link without removing it.
 - `fs.template(path, template, values, mode=0o644)` writes a file after
   replacing `{{name}}` placeholders from `values`.
 - `fs.sha256(path)` returns a file's SHA-256 digest.
@@ -131,5 +132,6 @@ directory.
 
 ## `ssh`
 
-- `ssh.key(path, type="ed25519", comment="", passphrase="")` generates a key
-  with `ssh-keygen` if it is missing. An empty comment uses the host name.
+- `ssh.key(path, type="ed25519", comment="", passphrase="")` generates an
+  `ed25519`, `ecdsa`, or `rsa` SSH key pair if it is missing. An empty comment
+  uses the host name.
