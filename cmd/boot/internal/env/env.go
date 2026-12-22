@@ -6,11 +6,14 @@
 package env
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	boot "go.astrophena.name/tools/cmd/boot/internal"
 
@@ -85,11 +88,18 @@ func (m *module) loadDir(_ *starlark.Thread, b *starlark.Builtin, args starlark.
 		return nil, err
 	}
 	dir := m.rt.ResolveSource(path)
-	matches, err := filepath.Glob(filepath.Join(dir, "*.conf"))
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return starlark.None, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	for _, match := range matches {
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".conf") {
+			continue
+		}
+		match := filepath.Join(dir, entry.Name())
 		if err := loadFile(m.rt, match); err != nil {
 			return nil, fmt.Errorf("%s: %w", match, err)
 		}
@@ -107,15 +117,25 @@ func loadFile(rt *boot.Runtime, path string) error {
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
-		line = strings.TrimPrefix(line, "export ")
+		if rest, ok := strings.CutPrefix(line, "export"); ok && len(rest) > 0 && unicode.IsSpace(rune(rest[0])) {
+			line = strings.TrimSpace(rest)
+		}
 		key, value, ok := strings.Cut(line, "=")
 		if !ok {
 			continue
 		}
 		key = strings.TrimSpace(key)
 		value = strings.TrimSpace(value)
-		value = strings.Trim(value, `"'`)
-		value = os.Expand(value, rt.EnvValue)
+		expand := true
+		if len(value) >= 2 && value[0] == '\'' && value[len(value)-1] == '\'' {
+			value = value[1 : len(value)-1]
+			expand = false
+		} else if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+			value = value[1 : len(value)-1]
+		}
+		if expand {
+			value = os.Expand(value, rt.EnvValue)
+		}
 		if err := rt.SetEnv(key, value); err != nil {
 			return err
 		}

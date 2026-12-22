@@ -85,10 +85,10 @@ func TestUserUnit(t *testing.T) {
 				"systemctl": `#!/bin/sh
 echo "$@" >> "` + log + `"
 case "$*" in
-"--user show periodic.timer --property=NeedDaemonReload --value") echo ` + tc.needReload + `; exit 0 ;;
-"--user is-enabled periodic.timer") echo enabled; exit 0 ;;
-"--user is-active periodic.timer") echo active; exit 0 ;;
-"--user daemon-reload"|"--user enable --now periodic.timer") exit 0 ;;
+"--user show --property=NeedDaemonReload --value -- periodic.timer") echo ` + tc.needReload + `; exit 0 ;;
+"--user is-enabled -- periodic.timer") echo enabled; exit 0 ;;
+"--user is-active -- periodic.timer") echo active; exit 0 ;;
+"--user daemon-reload"|"--user enable --now -- periodic.timer") exit 0 ;;
 *) exit 1 ;;
 esac
 `,
@@ -118,5 +118,44 @@ esac
 				t.Fatalf("mutating call = %v, want %v:\n%s", mutated, tc.wantReload, output)
 			}
 		})
+	}
+}
+
+func TestUserUnitStartWithoutEnable(t *testing.T) {
+	log := filepath.Join(t.TempDir(), "systemctl.log")
+	testutil.Commands(t, map[string]string{
+		"systemctl": `#!/bin/sh
+echo "$@" >> "` + log + `"
+case "$*" in
+"--user is-active -- oneshot.service") echo inactive; exit 3 ;;
+"--user start -- oneshot.service") exit 0 ;;
+*) exit 1 ;;
+esac
+`,
+	})
+
+	h := testutil.NewTask(t, "test")
+	m := &module{}
+	action := h.EmitOne("systemd.user_unit", m.userUnit, nil, []starlark.Tuple{
+		{starlark.String("name"), starlark.String("oneshot.service")},
+		{starlark.String("enabled"), starlark.False},
+		{starlark.String("started"), starlark.True},
+	})
+	got, err := action.Apply(t.Context(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != boot.ResultChange {
+		t.Fatalf("result = %s, want %s", got, boot.ResultChange)
+	}
+	output, err := os.ReadFile(log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(output), "enable") {
+		t.Fatalf("unexpected enable call:\n%s", output)
+	}
+	if !strings.Contains(string(output), "--user start -- oneshot.service") {
+		t.Fatalf("missing start call:\n%s", output)
 	}
 }

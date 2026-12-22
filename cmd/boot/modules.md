@@ -131,5 +131,6 @@ directory.
 
 ## `ssh`
 
-- `ssh.key(path, type="ed25519", comment="", passphrase="")` generates a key
-  with `ssh-keygen` if it is missing. An empty comment uses the host name.
+- `ssh.key(path, type="ed25519", comment="", passphrase="")` generates an
+  `ed25519`, `ecdsa`, or `rsa` SSH key pair if it is missing. An empty comment
+  uses the host name.

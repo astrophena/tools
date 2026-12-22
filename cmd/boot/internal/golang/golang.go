@@ -82,6 +82,11 @@ func (m *module) install(thread *starlark.Thread, b *starlark.Builtin, args star
 		return nil, fmt.Errorf("%s: %w", b.Name(), err)
 	}
 	for _, name := range names {
+		if strings.HasPrefix(name, "-") {
+			return nil, fmt.Errorf("%s: package %q cannot start with '-'", b.Name(), name)
+		}
+	}
+	for _, name := range names {
 		m.addInstallAction(thread, installSpec{
 			pkg:      name,
 			cwd:      cwd,
@@ -110,6 +115,15 @@ func (m *module) installLocal(thread *starlark.Thread, b *starlark.Builtin, args
 	); err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(pkg) == "" {
+		return nil, fmt.Errorf("%s: package cannot be empty", b.Name())
+	}
+	if strings.HasPrefix(pkg, "-") {
+		return nil, fmt.Errorf("%s: package %q cannot start with '-'", b.Name(), pkg)
+	}
+	if strings.TrimSpace(cwd) == "" {
+		return nil, fmt.Errorf("%s: cwd cannot be empty", b.Name())
+	}
 	m.addInstallAction(thread, installSpec{
 		pkg:          pkg,
 		cwd:          cwd,
@@ -137,7 +151,7 @@ func (m *module) addInstallAction(thread *starlark.Thread, spec installSpec) {
 	if spec.trimpath {
 		argv = append(argv, "-trimpath")
 	}
-	argv = append(argv, spec.pkg)
+	argv = append(argv, "--", spec.pkg)
 
 	var dir string
 	summary := strings.Join(argv, " ")
@@ -147,7 +161,7 @@ func (m *module) addInstallAction(thread *starlark.Thread, spec installSpec) {
 	}
 
 	boot.AddAction(thread, boot.Action{
-		Title:   "go install " + path.Base(packagePath(spec.pkg)),
+		Title:   "go install " + binaryName(packagePath(spec.pkg)),
 		Summary: summary,
 		Apply: func(ctx context.Context, dryRun bool) (boot.Result, error) {
 			if spec.conditionDir != "" {
@@ -190,11 +204,11 @@ func (m *module) installUpToDate(ctx context.Context, pkg, dir string) (bool, er
 	if dir != "" {
 		return localUpToDate(ctx, dir, info), nil
 	}
-	return proxyUpToDate(ctx, cmp.Or(m.proxyURL, defaultProxyURL), pkg, info)
+	return proxyUpToDate(ctx, m.proxyURL, pkg, info)
 }
 
 func binaryPath(ctx context.Context, pkg string) (string, error) {
-	name := path.Base(packagePath(pkg))
+	name := binaryName(packagePath(pkg))
 	out, err := boot.CommandOutput(ctx, "", "go", "env", "GOBIN", "GOPATH", "GOEXE")
 	if err != nil {
 		return "", err
@@ -211,6 +225,31 @@ func binaryPath(ctx context.Context, pkg string) (string, error) {
 		return "", errors.New("go env GOPATH is empty")
 	}
 	return filepath.Join(gopath, "bin", name+lines[2]), nil
+}
+
+// binaryName matches `go install` naming: for paths ending in a major version
+// suffix (/v2, /v3, ...), Go names the binary after the preceding path element.
+func binaryName(pkgPath string) string {
+	base := path.Base(pkgPath)
+	if isMajorVersionSuffix(base) {
+		parent := path.Base(path.Dir(pkgPath))
+		if parent != "" && parent != "." && parent != "/" {
+			return parent
+		}
+	}
+	return base
+}
+
+func isMajorVersionSuffix(elem string) bool {
+	if len(elem) < 2 || elem[0] != 'v' || elem[1] < '2' || elem[1] > '9' {
+		return false
+	}
+	for i := 2; i < len(elem); i++ {
+		if elem[i] < '0' || elem[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func packagePath(pkg string) string {
@@ -247,11 +286,50 @@ func proxyUpToDate(ctx context.Context, proxyURL, pkg string, info *buildinfo.Bu
 	if hasVersion && ver != "latest" {
 		return info.Main.Version == ver, nil
 	}
-	latestInfo, err := latestModule(ctx, proxyURL, info.Main.Path)
+	latestVer, err := resolveLatestVersion(ctx, proxyURL, info.Main.Path)
 	if err != nil {
 		return false, err
 	}
-	return info.Main.Version == latestInfo.Version, nil
+	return info.Main.Version == latestVer, nil
+}
+
+func resolveLatestVersion(ctx context.Context, proxyURL, modPath string) (string, error) {
+	if proxyURL != "" && proxyURL != defaultProxyURL {
+		info, err := latestModule(ctx, proxyURL, modPath)
+		return info.Version, err
+	}
+	if out, err := boot.CommandOutput(ctx, "", "go", "env", "GOPROXY", "GONOPROXY", "GOPRIVATE"); err == nil {
+		lines := strings.Split(strings.TrimRight(string(out), "\n"), "\n")
+		for len(lines) < 3 {
+			lines = append(lines, "")
+		}
+		goproxy, gonoproxy, goprivate := lines[0], lines[1], lines[2]
+		if modulepkg.MatchPrefixPatterns(gonoproxy, modPath) || modulepkg.MatchPrefixPatterns(goprivate, modPath) {
+			return commandText(ctx, "", "go", "list", "-m", "-f", "{{.Version}}", "--", modPath+"@latest")
+		}
+		if first := firstHTTPProxy(goproxy); first != "" {
+			info, err := latestModule(ctx, first, modPath)
+			return info.Version, err
+		}
+		if goproxy != "" {
+			return commandText(ctx, "", "go", "list", "-m", "-f", "{{.Version}}", "--", modPath+"@latest")
+		}
+	}
+	info, err := latestModule(ctx, cmp.Or(proxyURL, defaultProxyURL), modPath)
+	return info.Version, err
+}
+
+func firstHTTPProxy(goproxy string) string {
+	for entry := range strings.FieldsFuncSeq(goproxy, func(r rune) bool { return r == ',' || r == '|' }) {
+		entry = strings.TrimSpace(entry)
+		if strings.HasPrefix(entry, "https://") || strings.HasPrefix(entry, "http://") {
+			return entry
+		}
+		if entry == "direct" || entry == "off" {
+			return ""
+		}
+	}
+	return ""
 }
 
 type moduleInfo struct {
@@ -264,8 +342,9 @@ func latestModule(ctx context.Context, proxyURL, modPath string) (moduleInfo, er
 		return moduleInfo{}, err
 	}
 	info, err := request.Make[moduleInfo](ctx, request.Params{
-		Method: http.MethodGet,
-		URL:    strings.TrimRight(proxyURL, "/") + "/" + escaped + "/@latest",
+		Method:           http.MethodGet,
+		URL:              strings.TrimRight(proxyURL, "/") + "/" + escaped + "/@latest",
+		MaxResponseBytes: 1 << 20,
 		Headers: map[string]string{
 			"User-Agent": version.UserAgent(),
 		},

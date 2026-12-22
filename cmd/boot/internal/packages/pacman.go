@@ -143,11 +143,25 @@ func pacnewDiffs(ctx context.Context, files []string) string {
 	for _, path := range files {
 		original := strings.TrimSuffix(path, ".pacnew")
 		fmt.Fprintf(&buf, "diff for %s:\n", path)
-		if _, err := os.Stat(original); errors.Is(err, fs.ErrNotExist) {
+		origInfo, err := os.Stat(original)
+		if errors.Is(err, fs.ErrNotExist) {
 			fmt.Fprintln(&buf, "  (current file does not exist)")
 			continue
 		}
-		out, err := exec.CommandContext(ctx, "diff", "-u", original, path).CombinedOutput()
+		if err != nil {
+			fmt.Fprintf(&buf, "  (could not stat file: %v)\n", err)
+			continue
+		}
+		newInfo, err := os.Stat(path)
+		if err != nil {
+			fmt.Fprintf(&buf, "  (could not stat file: %v)\n", err)
+			continue
+		}
+		if origInfo.Mode().Perm()&0o004 == 0 || newInfo.Mode().Perm()&0o004 == 0 {
+			fmt.Fprintln(&buf, "  (diff omitted for restricted file)")
+			continue
+		}
+		out, err := exec.CommandContext(ctx, "diff", "-u", "--", original, path).CombinedOutput()
 		if err != nil {
 			if exitErr, ok := errors.AsType[*exec.ExitError](err); !ok || exitErr.ExitCode() != 1 {
 				fmt.Fprintf(&buf, "  (could not diff files: %v)\n", err)

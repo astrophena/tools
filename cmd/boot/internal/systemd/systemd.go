@@ -63,6 +63,9 @@ func (m *module) unit(thread *starlark.Thread, b *starlark.Builtin, user bool, a
 	if name == "" {
 		return nil, fmt.Errorf("%s: name cannot be empty", b.Name())
 	}
+	if strings.HasPrefix(name, "-") {
+		return nil, fmt.Errorf("%s: unit name %q cannot start with '-'", b.Name(), name)
+	}
 
 	boot.AddAction(thread, boot.Action{
 		Title:        "systemd " + name,
@@ -78,14 +81,14 @@ func (m *module) unit(thread *starlark.Thread, b *starlark.Builtin, user bool, a
 				}
 			}
 			if enabled {
-				ok, err := systemctlQuiet(ctx, m.rt, user, "is-enabled", name)
+				ok, err := systemctlQuiet(ctx, m.rt, user, "is-enabled", "--", name)
 				if err != nil {
 					return "", err
 				}
 				needsEnable = !ok
 			}
 			if started {
-				ok, err := systemctlQuiet(ctx, m.rt, user, "is-active", name)
+				ok, err := systemctlQuiet(ctx, m.rt, user, "is-active", "--", name)
 				if err != nil {
 					return "", err
 				}
@@ -102,13 +105,17 @@ func (m *module) unit(thread *starlark.Thread, b *starlark.Builtin, user bool, a
 					return "", err
 				}
 			}
-			if needsEnable || needsStart {
-				args := []string{"enable"}
-				if needsStart {
-					args = append(args, "--now")
+			switch {
+			case needsEnable && needsStart:
+				if err := runSystemctl(ctx, m.rt, user, "enable", "--now", "--", name); err != nil {
+					return "", err
 				}
-				args = append(args, name)
-				if err := runSystemctl(ctx, m.rt, user, args...); err != nil {
+			case needsEnable:
+				if err := runSystemctl(ctx, m.rt, user, "enable", "--", name); err != nil {
+					return "", err
+				}
+			case needsStart:
+				if err := runSystemctl(ctx, m.rt, user, "start", "--", name); err != nil {
 					return "", err
 				}
 			}
@@ -119,7 +126,7 @@ func (m *module) unit(thread *starlark.Thread, b *starlark.Builtin, user bool, a
 }
 
 func unitNeedsReload(ctx context.Context, rt *boot.Runtime, user bool, name string) (bool, error) {
-	argv := systemctlArgv(rt, user, false, "show", name, "--property=NeedDaemonReload", "--value")
+	argv := systemctlArgv(rt, user, false, "show", "--property=NeedDaemonReload", "--value", "--", name)
 	out, err := boot.CommandOutput(ctx, "", argv...)
 	if err != nil {
 		return false, err

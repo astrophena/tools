@@ -112,6 +112,13 @@ func (m *module) cloneOrSync(thread *starlark.Thread, b *starlark.Builtin, args 
 		return nil, err
 	}
 
+	if strings.HasPrefix(url, "-") {
+		return nil, fmt.Errorf("%s: url %q cannot start with '-'", b.Name(), url)
+	}
+	if strings.HasPrefix(revision, "-") {
+		return nil, fmt.Errorf("%s: revision %q cannot start with '-'", b.Name(), revision)
+	}
+
 	dst := m.rt.ResolveTarget(dest)
 	command := "git " + verb
 	summary := fmt.Sprintf("%s %s to %s", command, url, dst)
@@ -163,40 +170,57 @@ func updateRepository(ctx context.Context, dst, revision string, dryRun bool) (b
 	if revision != "" {
 		return syncRevision(ctx, dst, revision, dryRun)
 	}
-	if !hasUpstream(ctx, dst) {
+	remote, ok := upstreamRemote(ctx, dst)
+	if !ok {
 		return boot.ResultSkip, nil
 	}
 	if dryRun {
-		current, upstream, err := gitRevisions(ctx, dst)
+		behind, err := behindUpstream(ctx, dst)
 		if err != nil {
 			return "", err
 		}
-		if current == upstream {
+		if !behind {
 			return boot.ResultSkip, nil
 		}
 		return boot.ResultChange, nil
 	}
-	return fastForward(ctx, dst)
+	return fastForward(ctx, dst, remote)
 }
 
 func runGit(ctx context.Context, dst string, args ...string) error {
 	return boot.RunCommand(ctx, "", append([]string{"git", "-C", dst}, args...)...)
 }
 
-func hasUpstream(ctx context.Context, dst string) bool {
-	return runGit(ctx, dst, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}") == nil
+func upstreamRemote(ctx context.Context, dst string) (string, bool) {
+	out, err := boot.CommandOutput(ctx, "", "git", "-C", dst, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
+	if err != nil {
+		return "", false
+	}
+	remote, _, ok := strings.Cut(strings.TrimSpace(string(out)), "/")
+	if !ok || remote == "" {
+		return "origin", true
+	}
+	return remote, true
 }
 
-func fastForward(ctx context.Context, dst string) (boot.Result, error) {
-	if err := runGit(ctx, dst, "fetch", "--prune", "origin"); err != nil {
+func behindUpstream(ctx context.Context, dst string) (bool, error) {
+	out, err := boot.CommandOutput(ctx, "", "git", "-C", dst, "rev-list", "--count", "HEAD..@{u}")
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(string(out)) != "0", nil
+}
+
+func fastForward(ctx context.Context, dst, remote string) (boot.Result, error) {
+	if err := runGit(ctx, dst, "fetch", "--prune", "--", remote); err != nil {
 		return "", err
 	}
 
-	current, upstream, err := gitRevisions(ctx, dst)
+	behind, err := behindUpstream(ctx, dst)
 	if err != nil {
 		return "", err
 	}
-	if current == upstream {
+	if !behind {
 		return boot.ResultSkip, nil
 	}
 
@@ -207,20 +231,8 @@ func fastForward(ctx context.Context, dst string) (boot.Result, error) {
 	return boot.ResultChange, nil
 }
 
-func gitRevisions(ctx context.Context, dst string) (string, string, error) {
-	current, err := gitRevision(ctx, dst, "HEAD")
-	if err != nil {
-		return "", "", err
-	}
-	upstream, err := gitRevision(ctx, dst, "@{u}")
-	if err != nil {
-		return "", "", err
-	}
-	return current, upstream, nil
-}
-
 func gitRevision(ctx context.Context, dst, rev string) (string, error) {
-	out, err := boot.CommandOutput(ctx, "", "git", "-C", dst, "rev-parse", "--verify", rev)
+	out, err := boot.CommandOutput(ctx, "", "git", "-C", dst, "rev-parse", "--verify", "--end-of-options", rev)
 	if err != nil {
 		return "", err
 	}
@@ -231,7 +243,7 @@ func cloneRepository(ctx context.Context, url, dst, revision string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	if err := boot.RunCommand(ctx, "", "git", "clone", url, dst); err != nil {
+	if err := boot.RunCommand(ctx, "", "git", "clone", "--", url, dst); err != nil {
 		return err
 	}
 	if revision == "" {
@@ -248,22 +260,37 @@ func isDirty(ctx context.Context, dst string) (bool, error) {
 	return len(out) > 0, nil
 }
 
+func isCommitHash(rev string) bool {
+	if len(rev) != 40 && len(rev) != 64 {
+		return false
+	}
+	for i := range rev {
+		c := rev[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 func syncRevision(ctx context.Context, dst, revision string, dryRun bool) (boot.Result, error) {
 	current, err := gitRevision(ctx, dst, "HEAD")
 	if err != nil {
 		return "", err
 	}
-	resolved, err := gitRevision(ctx, dst, revision+"^{commit}")
-	if err == nil && current == resolved {
-		return boot.ResultSkip, nil
-	}
-	if dryRun {
-		return boot.ResultChange, nil
+	if dryRun || isCommitHash(revision) {
+		resolved, err := gitRevision(ctx, dst, revision+"^{commit}")
+		if err == nil && current == resolved {
+			return boot.ResultSkip, nil
+		}
+		if dryRun {
+			return boot.ResultChange, nil
+		}
 	}
 	if err := runGit(ctx, dst, "fetch", "--tags", "--prune", "origin"); err != nil {
 		return "", err
 	}
-	resolved, err = gitRevision(ctx, dst, revision+"^{commit}")
+	resolved, err := gitRevision(ctx, dst, revision+"^{commit}")
 	if err != nil {
 		return "", err
 	}

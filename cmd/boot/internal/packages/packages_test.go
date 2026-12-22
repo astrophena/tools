@@ -102,6 +102,9 @@ esac
 `,
 		"sudo": `#!/bin/sh
 printf 'sudo ' >> "$BOOT_APT_LOG"
+while [ "$1" = "-n" ] || [ "$1" = "--" ]; do
+	shift
+done
 exec "$@"
 `,
 	})
@@ -372,6 +375,7 @@ func (s stubManager) update(context.Context) error { return s.updateErr }
 func TestUpdateReportsRebootAfterSuccessfulApply(t *testing.T) {
 	cases := map[string]struct {
 		pm          stubManager
+		wantResult  boot.Result
 		wantWarning string
 	}{
 		"kernel_modules_updated": {
@@ -379,10 +383,12 @@ func TestUpdateReportsRebootAfterSuccessfulApply(t *testing.T) {
 				pending:        []string{"linux", "git", "nvidia-open"},
 				rebootPackages: []string{"linux", "nvidia-open"},
 			},
+			wantResult:  boot.ResultChange,
 			wantWarning: "machine needs rebooting after updating linux, nvidia-open",
 		},
 		"ordinary_package_updated": {
-			pm: stubManager{pending: []string{"git"}},
+			pm:         stubManager{pending: []string{"git"}},
+			wantResult: boot.ResultChange,
 		},
 		"update_failed": {
 			pm: stubManager{
@@ -404,8 +410,8 @@ func TestUpdateReportsRebootAfterSuccessfulApply(t *testing.T) {
 			if !errors.Is(err, tc.pm.updateErr) {
 				t.Fatalf("update error = %v, want %v", err, tc.pm.updateErr)
 			}
-			if result != boot.ResultChange {
-				t.Fatalf("update result = %s, want %s", result, boot.ResultChange)
+			if result != tc.wantResult {
+				t.Fatalf("update result = %q, want %q", result, tc.wantResult)
 			}
 			if got := strings.Join(warnings, "\n"); got != tc.wantWarning {
 				t.Fatalf("warning = %q, want %q", got, tc.wantWarning)
@@ -424,6 +430,9 @@ fi
 exit 0
 `,
 		"sudo": `#!/bin/sh
+while [ "$1" = "-n" ] || [ "$1" = "--" ]; do
+	shift
+done
 exec "$@"
 `,
 	})

@@ -47,6 +47,8 @@ type module struct {
 	rt *boot.Runtime
 }
 
+const modeMask = os.ModePerm | os.ModeSetuid | os.ModeSetgid | os.ModeSticky
+
 func (m *module) chmod(thread *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
 	var (
 		path string
@@ -62,13 +64,13 @@ func (m *module) chmod(thread *starlark.Thread, b *starlark.Builtin, args starla
 	}
 	boot.AddAction(thread, boot.Action{
 		Title:   "chmod " + filepath.Base(abs),
-		Summary: fmt.Sprintf("chmod %04o %s", targetMode.Perm(), abs),
+		Summary: fmt.Sprintf("chmod %04o %s", mode, abs),
 		Apply: func(_ context.Context, dryRun bool) (boot.Result, error) {
 			info, err := os.Stat(abs)
 			if err != nil {
 				return "", err
 			}
-			if info.Mode().Perm() == targetMode.Perm() {
+			if info.Mode()&modeMask == targetMode {
 				return boot.ResultSkip, nil
 			}
 			if dryRun {
@@ -184,7 +186,7 @@ func rsyncArgv(rt *boot.Runtime, sudo, dryRun bool, owner, group, src, dst strin
 	if owner != "" || group != "" {
 		argv = append(argv, "--chown="+owner+":"+group)
 	}
-	argv = append(argv, withTrailingSeparator(src), withTrailingSeparator(dst))
+	argv = append(argv, "--", withTrailingSeparator(src), withTrailingSeparator(dst))
 	if sudo {
 		argv = rt.SudoArgv(argv...)
 	}
@@ -228,10 +230,18 @@ func (m *module) addFile(thread *starlark.Thread, path, content string, mode os.
 		Apply: func(_ context.Context, dryRun bool) (boot.Result, error) {
 			info, err := os.Stat(abs)
 			if err == nil {
-				got, err2 := os.ReadFile(abs)
-				if err2 == nil && string(got) == content && info.Mode().Perm() == mode.Perm() {
+				if info.IsDir() {
+					return "", errors.New("exists and is a directory")
+				}
+				got, err := os.ReadFile(abs)
+				if err != nil {
+					return "", err
+				}
+				if string(got) == content && info.Mode()&modeMask == mode {
 					return boot.ResultSkip, nil
 				}
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return "", err
 			}
 
 			if dryRun {
@@ -240,10 +250,7 @@ func (m *module) addFile(thread *starlark.Thread, path, content string, mode os.
 			if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 				return "", err
 			}
-			if err := os.WriteFile(abs, []byte(content), mode); err != nil {
-				return "", err
-			}
-			if err := os.Chmod(abs, mode); err != nil {
+			if err := boot.WriteFileAtomic(abs, []byte(content), mode); err != nil {
 				return "", err
 			}
 			return boot.ResultChange, nil
@@ -348,7 +355,10 @@ func (m *module) dir(thread *starlark.Thread, b *starlark.Builtin, args starlark
 			case dryRun:
 				return boot.ResultChange, nil
 			default:
-				return boot.ResultChange, os.MkdirAll(abs, 0o755)
+				if err := os.MkdirAll(abs, 0o755); err != nil {
+					return "", err
+				}
+				return boot.ResultChange, nil
 			}
 		},
 	})
@@ -398,33 +408,77 @@ func (m *module) symlink(thread *starlark.Thread, b *starlark.Builtin, args star
 			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 				return "", err
 			}
-			if err := replacePath(dst, backup); err != nil {
+			if !backup && (info == nil || !info.IsDir()) {
+				if err := replaceSymlinkAtomic(src, dst); err != nil {
+					return "", err
+				}
+				return boot.ResultChange, nil
+			}
+			backupDst, err := replacePath(dst, backup)
+			if err != nil {
 				return "", err
 			}
-			return boot.ResultChange, os.Symlink(src, dst)
+			if err := os.Symlink(src, dst); err != nil {
+				if backupDst != "" {
+					_ = os.Rename(backupDst, dst)
+				}
+				return "", err
+			}
+			return boot.ResultChange, nil
 		},
 	})
 	return starlark.None, nil
 }
 
-func replacePath(path string, backup bool) error {
-	if !backup {
-		return os.RemoveAll(path)
-	}
-	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
-		return nil
-	} else if err != nil {
+func replaceSymlinkAtomic(src, dst string) error {
+	tmp, err := os.CreateTemp(filepath.Dir(dst), "."+filepath.Base(dst)+".link-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(path, backupPath(path))
+	tmpPath := tmp.Name()
+	tmp.Close()
+	if err := os.Remove(tmpPath); err != nil {
+		return err
+	}
+	if err := os.Symlink(src, tmpPath); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
-func backupPath(path string) string {
+func replacePath(path string, backup bool) (string, error) {
+	if !backup {
+		return "", os.RemoveAll(path)
+	}
+	if _, err := os.Lstat(path); errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	} else if err != nil {
+		return "", err
+	}
+	dst, err := backupPath(path)
+	if err != nil {
+		return "", err
+	}
+	if err := os.Rename(path, dst); err != nil {
+		return "", err
+	}
+	return dst, nil
+}
+
+func backupPath(path string) (string, error) {
 	stamp := time.Now().UTC().Format("20060102T150405Z")
 	candidate := path + ".backup-" + stamp
 	for i := 2; ; i++ {
-		if _, err := os.Lstat(candidate); errors.Is(err, fs.ErrNotExist) {
-			return candidate
+		_, err := os.Lstat(candidate)
+		if errors.Is(err, fs.ErrNotExist) {
+			return candidate, nil
+		}
+		if err != nil {
+			return "", err
 		}
 		candidate = fmt.Sprintf("%s.backup-%s-%d", path, stamp, i)
 	}

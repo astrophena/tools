@@ -40,3 +40,36 @@ func TestSSHKeySkipsExistingKey(t *testing.T) {
 		t.Errorf("got result %v, want %v", res, boot.ResultSkip)
 	}
 }
+
+func TestSSHKeyGeneratesPair(t *testing.T) {
+	root := t.TempDir()
+	keyPath := filepath.Join(root, "ssh", "id_ed25519")
+	m := &module{rt: &boot.Runtime{Root: root}}
+	h := testutil.NewTask(t, "test")
+	action := h.EmitOne("ssh.key", m.key, nil, []starlark.Tuple{
+		{starlark.String("path"), starlark.String(keyPath)},
+		{starlark.String("comment"), starlark.String("test@host")},
+		{starlark.String("passphrase"), starlark.String("s3cr3t")},
+	})
+	res, err := action.Apply(t.Context(), false)
+	if err != nil {
+		t.Fatalf("apply failed: %v", err)
+	}
+	if res != boot.ResultChange {
+		t.Fatalf("got result %v, want %v", res, boot.ResultChange)
+	}
+	info, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("private key mode = %o, want 600", info.Mode().Perm())
+	}
+	pub, err := os.ReadFile(keyPath + ".pub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pub) == 0 {
+		t.Fatal("public key is empty")
+	}
+}
