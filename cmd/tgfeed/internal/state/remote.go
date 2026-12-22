@@ -18,6 +18,7 @@ import (
 	"github.com/coder/websocket"
 	"go.astrophena.name/base/version"
 	"go.astrophena.name/plug"
+	"go.astrophena.name/plug/plugupgrade"
 	"go.astrophena.name/tools/cmd/tgfeed/internal/admin/tgfeed"
 )
 
@@ -32,64 +33,58 @@ func dialRemote(ctx context.Context, address string, tlsConfig *tls.Config) (*St
 	ctx, cancel := context.WithTimeout(ctx, remoteTimeout)
 	defer cancel()
 
-	// RFC 6455 needs an HTTP/1.1 upgrade, including on hosts that advertise HTTP/2.
-	protocols := new(http.Protocols)
-	protocols.SetHTTP1(true)
-	transport := &http.Transport{
-		Proxy: http.ProxyFromEnvironment, Protocols: protocols, TLSClientConfig: tlsConfig,
+	dialer := plugupgrade.Dialer{
+		Header:    http.Header{"User-Agent": {version.UserAgent()}},
+		TLSConfig: tlsConfig,
 	}
-	defer transport.CloseIdleConnections()
-
-	headers := make(http.Header)
-	headers.Set("User-Agent", version.UserAgent())
-	endpoint := "ws://unix/plug"
-	if strings.HasPrefix(address, "/") {
-		transport.Proxy = nil
-		transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return (&net.Dialer{}).DialContext(ctx, "unix", address)
+	dial := func(ctx context.Context) (net.Conn, error) {
+		if strings.HasPrefix(address, "/") {
+			return dialUnixWebSocket(ctx, address, dialer.Header)
 		}
-	} else {
 		u, err := url.Parse(address)
-		if err != nil || u.Hostname() == "" || u.Fragment != "" {
+		if err != nil {
 			return nil, errors.New("invalid remote admin URL")
 		}
 		switch u.Scheme {
 		case "http", "https":
+			// HTTP(S) addresses are admin base URLs, not raw Plug upgrade endpoints.
+			u.Scheme = "ws" + strings.TrimPrefix(u.Scheme, "http")
 			u = u.JoinPath("plug")
 		case "ws", "wss":
 			if u.Path == "" || u.Path == "/" {
 				u.Path = "/plug"
 			}
-		default:
-			return nil, fmt.Errorf("unsupported remote admin URL scheme %q", u.Scheme)
 		}
 		if u.User != nil {
 			password, _ := u.User.Password()
-			(&http.Request{Header: headers}).SetBasicAuth(u.User.Username(), password)
+			(&http.Request{Header: dialer.Header}).SetBasicAuth(u.User.Username(), password)
 			u.User = nil
 		}
-		endpoint = u.String()
+		return dialer.DialContext(ctx, u.String())
 	}
-
-	ws, _, err := websocket.Dial(ctx, endpoint, &websocket.DialOptions{
-		HTTPClient: &http.Client{
-			Transport: transport,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		},
-		HTTPHeader: headers,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("connect to remote admin WebSocket: %w", err)
-	}
-	// The handshake timeout must not become the lifetime of the upgraded connection.
-	conn := websocket.NetConn(context.WithoutCancel(ctx), ws, websocket.MessageBinary)
-	raw, err := plug.NewClient(ctx, conn, &tgfeed.Schema, plug.ClientOptions{
+	raw, err := plug.DialFunc(ctx, dial, &tgfeed.Schema, plug.ClientOptions{
 		Limits: plug.Limits{MaxFrameSize: 4 << 20},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("connect to remote admin RPC: %w", err)
 	}
 	return &Store{client: tgfeed.NewClient(raw)}, nil
+}
+
+// plugupgrade.Dialer only dials TCP; systemd also serves /plug on a Unix socket.
+func dialUnixWebSocket(ctx context.Context, path string, headers http.Header) (net.Conn, error) {
+	tr := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", path)
+	}}
+	defer tr.CloseIdleConnections()
+	ws, _, err := websocket.Dial(ctx, "ws://unix/plug", &websocket.DialOptions{
+		HTTPClient: &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}},
+		HTTPHeader: headers,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return websocket.NetConn(context.WithoutCancel(ctx), ws, websocket.MessageBinary), nil
 }
