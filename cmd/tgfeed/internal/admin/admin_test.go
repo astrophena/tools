@@ -6,6 +6,7 @@ package admin
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"math"
@@ -24,7 +25,6 @@ import (
 	"go.astrophena.name/plug"
 	"go.astrophena.name/plug/plugupgrade"
 	"go.astrophena.name/tools/cmd/tgfeed/internal/admin/tgfeed"
-	tgfeedhttp "go.astrophena.name/tools/cmd/tgfeed/internal/admin/tgfeedhttp"
 	"go.astrophena.name/tools/cmd/tgfeed/internal/state"
 	"go.astrophena.name/tools/cmd/tgfeed/internal/stats"
 )
@@ -34,7 +34,20 @@ const testDefaultErrorTemplate = "Default error template."
 func TestAdmin(t *testing.T) {
 	t.Parallel()
 
-	setup := func(t *testing.T, fsys fs.FS) (*httptest.Server, *tgfeedhttp.Client, *stats.Store, string) {
+	dial := func(t *testing.T, endpoint string) *tgfeed.Client {
+		t.Helper()
+		var d plugupgrade.Dialer
+		raw, err := plug.DialFunc(t.Context(), func(ctx context.Context) (net.Conn, error) {
+			return d.DialContext(ctx, endpoint)
+		}, &tgfeed.Schema, plug.ClientOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { raw.Close() })
+		return tgfeed.NewClient(raw)
+	}
+
+	setup := func(t *testing.T, fsys fs.FS) (*httptest.Server, *tgfeed.Client, *stats.Store, string) {
 		t.Helper()
 		stateDir := t.TempDir()
 
@@ -90,7 +103,7 @@ func TestAdmin(t *testing.T) {
 		srv := httptest.NewServer(h)
 		t.Cleanup(srv.Close)
 
-		client := tgfeedhttp.NewClient(srv.URL, tgfeedhttp.WithHTTPClient(srv.Client()))
+		client := dial(t, "ws"+strings.TrimPrefix(srv.URL, "http")+"/plug")
 		return srv, client, statsStore, stateDir
 	}
 
@@ -118,13 +131,13 @@ func TestAdmin(t *testing.T) {
 		testutil.AssertEqual(t, got, `feed(url="https://example.com")`)
 
 		// Validation failure returns InvalidInput.
-		err = client.SetConfig(t.Context(), tgfeedhttp.SetConfigRequest{Content: "invalid"})
-		if inv, ok := errors.AsType[*tgfeedhttp.InvalidInput](err); !ok || !strings.Contains(inv.Message, "invalid config") {
+		err = client.SetConfig(t.Context(), tgfeed.SetConfigRequest{Content: "invalid"})
+		if inv, ok := errors.AsType[*tgfeed.InvalidInput](err); !ok || !strings.Contains(inv.Message, "invalid config") {
 			t.Fatalf("expected InvalidInput, got %v", err)
 		}
 
 		want := `feed(url="https://new.example.com")`
-		if err := client.SetConfig(t.Context(), tgfeedhttp.SetConfigRequest{Content: want}); err != nil {
+		if err := client.SetConfig(t.Context(), tgfeed.SetConfigRequest{Content: want}); err != nil {
 			t.Fatal(err)
 		}
 		testutil.AssertEqual(t, readFile(t, filepath.Join(dir, "config.star")), want)
@@ -138,8 +151,8 @@ func TestAdmin(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = lockFile.Close() })
 
-		err = client.SetConfig(t.Context(), tgfeedhttp.SetConfigRequest{Content: "feed()"})
-		if conf, ok := errors.AsType[*tgfeedhttp.Conflict](err); !ok || !strings.Contains(conf.Message, "run is in progress") {
+		err = client.SetConfig(t.Context(), tgfeed.SetConfigRequest{Content: "feed()"})
+		if conf, ok := errors.AsType[*tgfeed.Conflict](err); !ok || !strings.Contains(conf.Message, "run is in progress") {
 			t.Fatalf("expected Conflict, got %v", err)
 		}
 	})
@@ -154,7 +167,7 @@ func TestAdmin(t *testing.T) {
 			t.Fatal("expected feed to start disabled")
 		}
 
-		if err := client.ReenableFeed(t.Context(), tgfeedhttp.ReenableFeedRequest{URL: "https://example.com"}); err != nil {
+		if err := client.ReenableFeed(t.Context(), tgfeed.ReenableFeedRequest{URL: "https://example.com"}); err != nil {
 			t.Fatal(err)
 		}
 		st, err = client.GetState(t.Context())
@@ -164,10 +177,23 @@ func TestAdmin(t *testing.T) {
 		testutil.AssertEqual(t, st["https://example.com"].Disabled, false)
 		testutil.AssertEqual(t, st["https://example.com"].ErrorCount, int64(0))
 
-		err = client.ReenableFeed(t.Context(), tgfeedhttp.ReenableFeedRequest{URL: "https://missing.example.com"})
-		if _, ok := errors.AsType[*tgfeedhttp.NotFound](err); !ok {
+		err = client.ReenableFeed(t.Context(), tgfeed.ReenableFeedRequest{URL: "https://missing.example.com"})
+		if _, ok := errors.AsType[*tgfeed.NotFound](err); !ok {
 			t.Fatalf("expected NotFound, got %v", err)
 		}
+
+		// SetState replaces the entire persisted state, not just the supplied keys.
+		const newURL = "https://new.example.com"
+		replacement := map[string]tgfeed.FeedState{newURL: {LastError: "new error"}}
+		if err := client.SetState(t.Context(), tgfeed.SetStateRequest{State: replacement}); err != nil {
+			t.Fatal(err)
+		}
+		st, err = client.GetState(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		testutil.AssertEqual(t, len(st), 1)
+		testutil.AssertEqual(t, st[newURL].LastError, "new error")
 	})
 
 	t.Run("error_template", func(t *testing.T) {
@@ -178,7 +204,7 @@ func TestAdmin(t *testing.T) {
 		}
 		testutil.AssertEqual(t, got, testDefaultErrorTemplate)
 
-		if err := client.SetErrorTemplate(t.Context(), tgfeedhttp.SetErrorTemplateRequest{Content: "New template"}); err != nil {
+		if err := client.SetErrorTemplate(t.Context(), tgfeed.SetErrorTemplateRequest{Content: "New template"}); err != nil {
 			t.Fatal(err)
 		}
 		testutil.AssertEqual(t, readFile(t, filepath.Join(dir, "error.tmpl")), "New template")
@@ -186,7 +212,7 @@ func TestAdmin(t *testing.T) {
 
 	t.Run("stats_list_and_get", func(t *testing.T) {
 		_, client, _, _ := setup(t, initialFS)
-		runs, err := client.ListRuns(t.Context(), tgfeedhttp.ListRunsRequest{})
+		runs, err := client.ListRuns(t.Context(), tgfeed.ListRunsRequest{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -194,14 +220,14 @@ func TestAdmin(t *testing.T) {
 		testutil.AssertEqual(t, runs[0].StartTime.Format(time.RFC3339), "2023-01-02T12:00:00Z")
 		testutil.AssertEqual(t, runs[1].StartTime.Format(time.RFC3339), "2023-01-01T12:00:00Z")
 
-		run, err := client.GetRun(t.Context(), tgfeedhttp.GetRunRequest{StartedAtUnix: runs[0].StartedAtUnix})
+		run, err := client.GetRun(t.Context(), tgfeed.GetRunRequest{StartedAtUnix: runs[0].StartedAtUnix})
 		if err != nil {
 			t.Fatal(err)
 		}
 		testutil.AssertEqual(t, run.FetchRetriesTotal, int64(2))
 
-		_, err = client.GetRun(t.Context(), tgfeedhttp.GetRunRequest{StartedAtUnix: 1})
-		if _, ok := errors.AsType[*tgfeedhttp.NotFound](err); !ok {
+		_, err = client.GetRun(t.Context(), tgfeed.GetRunRequest{StartedAtUnix: 1})
+		if _, ok := errors.AsType[*tgfeed.NotFound](err); !ok {
 			t.Fatalf("expected NotFound, got %v", err)
 		}
 	})
@@ -214,7 +240,7 @@ func TestAdmin(t *testing.T) {
 			}
 		}
 
-		runs, err := client.ListRuns(t.Context(), tgfeedhttp.ListRunsRequest{Limit: tgfeedhttp.Some(uint32(math.MaxUint32))})
+		runs, err := client.ListRuns(t.Context(), tgfeed.ListRunsRequest{Limit: plug.Some(uint32(math.MaxUint32))})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -232,17 +258,21 @@ func TestAdmin(t *testing.T) {
 		resp.Body.Close()
 		testutil.AssertEqual(t, resp.StatusCode, http.StatusOK)
 
-		// Native Plug RPC over HTTP Upgrade at /plug.
-		d := new(plugupgrade.Dialer)
-		rawClient, err := plug.DialFunc(t.Context(), func(ctx context.Context) (net.Conn, error) {
-			return d.DialContext(ctx, srv.URL+"/plug")
-		}, &tgfeed.Schema, plug.ClientOptions{})
+		// The JSON endpoint remains usable without the generated HTTP client.
+		resp, err = srv.Client().Get(srv.URL + "/api/config")
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer rawClient.Close()
+		defer resp.Body.Close()
+		testutil.AssertEqual(t, resp.StatusCode, http.StatusOK)
+		var config string
+		if err := json.NewDecoder(resp.Body).Decode(&config); err != nil {
+			t.Fatal(err)
+		}
+		testutil.AssertEqual(t, config, `feed(url="https://example.com")`)
 
-		rpcClient := tgfeed.NewClient(rawClient)
+		// In addition to WebSockets, /plug still accepts a native HTTP Upgrade.
+		rpcClient := dial(t, srv.URL+"/plug")
 		cfgText, err := rpcClient.GetConfig(t.Context())
 		if err != nil {
 			t.Fatal(err)
