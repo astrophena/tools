@@ -66,6 +66,11 @@ func TestRun(t *testing.T) {
 		dryBefore = append(dryBefore, e.Name())
 	}
 
+	collisionDir := copyTestFiles(t, "testdata/mp3/*.mp3")
+	if err := os.WriteFile(filepath.Join(collisionDir, "5. Fake Track 3.mp3"), []byte("keep me"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
 	clitest.Run(t, func(*testing.T) *app { return new(app) }, map[string]clitest.Case[*app]{
 		"without_directory": {
 			Parallel: true,
@@ -82,6 +87,18 @@ func TestRun(t *testing.T) {
 					"5. Fake Track 3.mp3",
 					"6. Fake Track 4.mp3",
 				})
+			},
+		},
+		"collision_skipped": {
+			Parallel:     true,
+			Args:         []string{collisionDir},
+			WantInStderr: `"msg":"finished","processed":4,"renamed":3,"existing":1`,
+			CheckFunc: func(t *testing.T, _ *app) {
+				got, err := os.ReadFile(filepath.Join(collisionDir, "5. Fake Track 3.mp3"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				testutil.AssertEqual(t, string(got), "keep me")
 			},
 		},
 		"skipped_not_audio": {

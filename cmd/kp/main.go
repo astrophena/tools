@@ -49,11 +49,12 @@ func (a *app) Run(ctx context.Context) error {
 		return fmt.Errorf("%w: %v", errInvalidFormat, err)
 	}
 
-	if len(env.Args) == 0 {
-		return fmt.Errorf("%w: missing required argument 'file'", cli.ErrInvalidArgs)
-	}
-	if !a.list && len(env.Args) < 2 {
-		return fmt.Errorf("%w: missing required arguments 'file' and/or 'entry'", cli.ErrInvalidArgs)
+	if a.list {
+		if len(env.Args) != 1 {
+			return fmt.Errorf("%w: expected 1 argument 'file'", cli.ErrInvalidArgs)
+		}
+	} else if len(env.Args) != 2 {
+		return fmt.Errorf("%w: expected 2 arguments 'file' and 'entry'", cli.ErrInvalidArgs)
 	}
 
 	file := env.Args[0]
@@ -78,13 +79,14 @@ func (a *app) Run(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("%w: %v", errFailOpen, err)
 	}
+	if db.Content == nil || db.Content.Root == nil {
+		return fmt.Errorf("%w: database has no root group", errFailOpen)
+	}
 
 	if a.list {
 		for _, g := range db.Content.Root.Groups {
-			for i := range g.Entries {
-				if err := printEntry(tmpl, &g.Entries[i], env.Stdout); err != nil {
-					return err
-				}
+			if err := listEntries(g, tmpl, env.Stdout); err != nil {
+				return err
 			}
 		}
 		return nil
@@ -97,6 +99,20 @@ func (a *app) Run(ctx context.Context) error {
 		}
 	}
 	return fmt.Errorf("entry %q %w", title, errNotFound)
+}
+
+func listEntries(g gokeepasslib.Group, tmpl *template.Template, stdout io.Writer) error {
+	for i := range g.Entries {
+		if err := printEntry(tmpl, &g.Entries[i], stdout); err != nil {
+			return err
+		}
+	}
+	for _, sg := range g.Groups {
+		if err := listEntries(sg, tmpl, stdout); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func printEntry(tmpl *template.Template, e *gokeepasslib.Entry, stdout io.Writer) error {

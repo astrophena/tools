@@ -8,7 +8,6 @@
 package main
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"embed"
@@ -16,6 +15,7 @@ import (
 	"flag"
 	"fmt"
 	"html"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net"
@@ -62,6 +62,9 @@ func (a *app) Run(ctx context.Context) error {
 func (a *app) setup(ctx context.Context) (*web.Server, string, func() error, error) {
 	env := cli.GetEnv(ctx)
 
+	if len(env.Args) > 1 {
+		return nil, "", nil, fmt.Errorf("%w: expected at most one directory argument", cli.ErrInvalidArgs)
+	}
 	dir := "."
 	if len(env.Args) == 1 {
 		dir = env.Args[0]
@@ -126,18 +129,25 @@ func newServer(addr string, fsys fs.FS) *server {
 }
 
 func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	p := r.URL.Path
-	if p == "/" {
+	p := path.Clean(r.URL.Path)
+	if p == "/" || p == "." {
 		p = s.findIndexFile()
 	}
-	p = strings.TrimPrefix(path.Clean(p), "/")
+	p = strings.TrimPrefix(p, "/")
 
-	fi, err := fs.Stat(s.fsys, p)
+	f, err := s.fsys.Open(p)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			web.RespondError(w, r, web.ErrNotFound)
 			return
 		}
+		web.RespondError(w, r, fmt.Errorf("opening file: %w", err))
+		return
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
 		web.RespondError(w, r, fmt.Errorf("reading file info: %w", err))
 		return
 	}
@@ -146,14 +156,23 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	b, err := fs.ReadFile(s.fsys, p)
-	if err != nil {
-		web.RespondError(w, r, fmt.Errorf("reading file: %w", err))
+	if !strings.HasSuffix(p, ".md") {
+		if rs, ok := f.(io.ReadSeeker); ok {
+			http.ServeContent(w, r, fi.Name(), fi.ModTime(), rs)
+			return
+		}
+		b, err := io.ReadAll(f)
+		if err != nil {
+			web.RespondError(w, r, fmt.Errorf("reading file: %w", err))
+			return
+		}
+		http.ServeContent(w, r, fi.Name(), fi.ModTime(), bytes.NewReader(b))
 		return
 	}
 
-	if !strings.HasSuffix(p, ".md") {
-		http.ServeContent(w, r, fi.Name(), fi.ModTime(), bytes.NewReader(b))
+	b, err := io.ReadAll(f)
+	if err != nil {
+		web.RespondError(w, r, fmt.Errorf("reading file: %w", err))
 		return
 	}
 
@@ -162,7 +181,7 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	sections := tableOfContents(doc.Blocks)
 	intro, content := splitDocument(doc)
 	data := pageData{
-		title:    parseTitle(b),
+		title:    parseTitle(doc),
 		intro:    intro,
 		content:  content,
 		sections: sections,
@@ -266,11 +285,10 @@ func (s *server) findIndexFile() string {
 	return "index.md"
 }
 
-func parseTitle(b []byte) string {
-	s := bufio.NewScanner(bytes.NewReader(b))
-	for s.Scan() {
-		if line := s.Text(); strings.HasPrefix(line, "#") {
-			return strings.TrimPrefix(line, "# ")
+func parseTitle(doc *markdown.Document) string {
+	for _, b := range doc.Blocks {
+		if h, ok := b.(*markdown.Heading); ok {
+			return innerText(h.Text.Inline)
 		}
 	}
 	return ""
@@ -299,6 +317,8 @@ func writeInnerText(b *strings.Builder, inlines []markdown.Inline) {
 			writeInnerText(b, v.Inner)
 		case *markdown.Escaped:
 			b.WriteString(v.Plain.Text)
+		case *markdown.HTMLTag:
+			b.WriteString(v.Text)
 		case *markdown.SoftBreak, *markdown.HardBreak:
 			b.WriteByte(' ')
 		}

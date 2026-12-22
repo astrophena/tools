@@ -86,7 +86,7 @@ func (a *app) Run(ctx context.Context) error {
 				return err
 			}
 			if a.sort == "time" {
-				keys[f.Name()] = info.ModTime().Unix()
+				keys[f.Name()] = info.ModTime().UnixNano()
 			} else {
 				keys[f.Name()] = info.Size()
 			}
@@ -100,10 +100,18 @@ func (a *app) Run(ctx context.Context) error {
 		})
 	}
 
-	return a.rename(ctx, root, dir, files)
+	return a.rename(ctx, root, dir, entries, files)
 }
 
-func (a *app) rename(ctx context.Context, root *os.Root, dir string, files []fs.DirEntry) error {
+func (a *app) rename(ctx context.Context, root *os.Root, dir string, entries, files []fs.DirEntry) error {
+	var present map[string]bool
+	if a.dry {
+		present = make(map[string]bool, len(entries))
+		for _, e := range entries {
+			present[e.Name()] = true
+		}
+	}
+
 	n := a.start
 	for _, d := range files {
 		var (
@@ -114,6 +122,19 @@ func (a *app) rename(ctx context.Context, root *os.Root, dir string, files []fs.
 			newLogPath = filepath.Join(dir, newName)
 		)
 
+		if a.dry {
+			if present[newName] {
+				logger.Info(ctx, "file already exists, skipping", slog.String("path", newLogPath))
+				n++
+				continue
+			}
+			logger.Info(ctx, "would rename", slog.String("from", oldLogPath), slog.String("to", newLogPath))
+			delete(present, oldName)
+			present[newName] = true
+			n++
+			continue
+		}
+
 		switch _, err := root.Stat(newName); {
 		case err == nil:
 			logger.Info(ctx, "file already exists, skipping", slog.String("path", newLogPath))
@@ -123,13 +144,9 @@ func (a *app) rename(ctx context.Context, root *os.Root, dir string, files []fs.
 			return err
 		}
 
-		if a.dry {
-			logger.Info(ctx, "would rename", slog.String("from", oldLogPath), slog.String("to", newLogPath))
-		} else {
-			logger.Info(ctx, "renaming", slog.String("from", oldLogPath), slog.String("to", newLogPath))
-			if err := root.Rename(oldName, newName); err != nil {
-				return err
-			}
+		logger.Info(ctx, "renaming", slog.String("from", oldLogPath), slog.String("to", newLogPath))
+		if err := root.Rename(oldName, newName); err != nil {
+			return err
 		}
 
 		n++

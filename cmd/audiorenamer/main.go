@@ -79,13 +79,14 @@ func (a *app) Run(ctx context.Context) error {
 	}
 
 	stripSlashes := strings.NewReplacer("/", "", "\\", "")
+	planned := make(map[string]bool)
 	var processed, existing, renamed int
 
 	if err := fs.WalkDir(root.FS(), ".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() {
+		if !d.Type().IsRegular() {
 			return nil
 		}
 
@@ -120,6 +121,19 @@ func (a *app) Run(ctx context.Context) error {
 			existing++
 			return nil
 		}
+		if planned[dest] {
+			logger.Warn(ctx, "destination already exists, skipping", slog.String("from", path), slog.String("to", dest))
+			existing++
+			return nil
+		}
+		switch _, err := root.Stat(dest); {
+		case err == nil:
+			logger.Warn(ctx, "destination already exists, skipping", slog.String("from", path), slog.String("to", dest))
+			existing++
+			return nil
+		case !errors.Is(err, fs.ErrNotExist):
+			return err
+		}
 
 		logMsg := "renaming"
 		if a.dry {
@@ -131,6 +145,7 @@ func (a *app) Run(ctx context.Context) error {
 				return err
 			}
 		}
+		planned[dest] = true
 		renamed++
 
 		return nil
