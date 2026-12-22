@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"go.astrophena.name/base/request"
 	"go.astrophena.name/base/safefile"
@@ -58,8 +59,13 @@ func NewStore(opts Options) *Store {
 		httpClient: opts.HTTPClient,
 	}
 	if strings.HasPrefix(opts.RemoteURL, "/") {
+		timeout := 30 * time.Second
+		if opts.HTTPClient != nil && opts.HTTPClient.Timeout > 0 {
+			timeout = opts.HTTPClient.Timeout
+		}
 		s.baseURL = "http://unix"
 		s.httpClient = &http.Client{
+			Timeout: timeout,
 			Transport: &http.Transport{
 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 					return (&net.Dialer{}).DialContext(ctx, "unix", opts.RemoteURL)
@@ -159,7 +165,7 @@ func (s *Store) SaveState(ctx context.Context, stateMap map[string]*Feed) error 
 // SaveStateJSON writes raw feed state JSON.
 func (s *Store) SaveStateJSON(ctx context.Context, content []byte) error {
 	if s.opts.RemoteURL == "" {
-		return safefile.WriteFile(filepath.Join(s.opts.StateDir, "state.json"), content, 0o644)
+		return safefile.WriteFile(filepath.Join(s.opts.StateDir, "state.json"), content, 0o600)
 	}
 	if err := s.saveRemote(ctx, "/api/state", "application/json", content); err != nil {
 		return fmt.Errorf("failed to save state to remote: %w", err)
@@ -170,7 +176,7 @@ func (s *Store) SaveStateJSON(ctx context.Context, content []byte) error {
 // SaveConfig writes config.star.
 func (s *Store) SaveConfig(ctx context.Context, config string) error {
 	if s.opts.RemoteURL == "" {
-		return safefile.WriteFile(filepath.Join(s.opts.StateDir, "config.star"), []byte(config), 0o644)
+		return safefile.WriteFile(filepath.Join(s.opts.StateDir, "config.star"), []byte(config), 0o600)
 	}
 	if err := s.saveRemote(ctx, "/api/config", "text/plain", []byte(config)); err != nil {
 		return fmt.Errorf("failed to save config to remote: %w", err)
@@ -181,7 +187,7 @@ func (s *Store) SaveConfig(ctx context.Context, config string) error {
 // SaveErrorTemplate writes error.tmpl.
 func (s *Store) SaveErrorTemplate(ctx context.Context, content string) error {
 	if s.opts.RemoteURL == "" {
-		return safefile.WriteFile(filepath.Join(s.opts.StateDir, "error.tmpl"), []byte(content), 0o644)
+		return safefile.WriteFile(filepath.Join(s.opts.StateDir, "error.tmpl"), []byte(content), 0o600)
 	}
 	if err := s.saveRemote(ctx, "/api/error-template", "text/plain", []byte(content)); err != nil {
 		return fmt.Errorf("failed to save error template to remote: %w", err)
