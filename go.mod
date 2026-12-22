@@ -1,6 +1,6 @@
 module go.astrophena.name/tools
 
-go 1.27
+go 1.27.5
 
 require (
 	crawshaw.dev/jsonfile v0.0.0-20240206193014-699d1dad804e
@@ -13,9 +13,10 @@ require (
 	github.com/tobischo/gokeepasslib/v3 v3.7.1
 	go.astrophena.name/base v0.26.0
 	go.starlark.net v0.0.0-20261021141710-4f4267fb140d
-	golang.org/x/mod v0.42.0
-	golang.org/x/sys v0.49.0
-	golang.org/x/term v0.47.0
+	golang.org/x/crypto v0.61.0
+	golang.org/x/mod v0.43.0
+	golang.org/x/sys v0.51.0
+	golang.org/x/term v0.49.0
 	rsc.io/markdown v0.0.0-20241212154241-6bf72452917f
 )
 
@@ -37,12 +38,11 @@ require (
 	github.com/natefinch/atomic v1.0.1 // indirect
 	github.com/restic/chunker v0.5.0 // indirect
 	github.com/tobischo/argon2 v0.2.0 // indirect
-	golang.org/x/crypto v0.58.0 // indirect
 	golang.org/x/exp/typeparams v0.0.0-20260820142414-ca536658362e // indirect
-	golang.org/x/net v0.62.0 // indirect
-	golang.org/x/sync v0.24.0 // indirect
-	golang.org/x/text v0.43.0 // indirect
-	golang.org/x/tools v0.51.0 // indirect
+	golang.org/x/net v0.65.0 // indirect
+	golang.org/x/sync v0.25.0 // indirect
+	golang.org/x/text v0.45.0 // indirect
+	golang.org/x/tools v0.53.0 // indirect
 	honnef.co/go/tools v0.8.2 // indirect
 	kernel.org/pub/linux/libs/security/libcap/psx v1.2.78 // indirect
 )

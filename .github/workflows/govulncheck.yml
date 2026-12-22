@@ -2,6 +2,8 @@ name: "govulncheck"
 on:
   schedule:
     - cron: "0 0 * * MON"
+permissions:
+  contents: "read"
 jobs:
   govulncheck:
     name: "govulncheck"
