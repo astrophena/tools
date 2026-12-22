@@ -101,7 +101,7 @@ type fetcher struct {
 
 func (f *fetcher) Flags(fs *flag.FlagSet) {
 	fs.BoolVar(&f.dry, "dry", false, "Enable dry-run mode: log actions, but don't send updates or save state.")
-	fs.StringVar(&f.remoteURL, "remote", "", "Remote admin API URL (e.g., 'http://localhost:8080' or '/run/tgfeed/admin-socket').")
+	fs.StringVar(&f.remoteURL, "remote", "", "Remote admin HTTP(S) base URL, WebSocket endpoint, or Unix socket path.")
 }
 
 func (f *fetcher) Run(ctx context.Context) error {
@@ -554,12 +554,22 @@ func (f *fetcher) edit(ctx context.Context) error {
 		}
 		defer release()
 	}
-	return f.store.SaveConfig(ctx, f.config)
+	store, err := f.openStore(ctx)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	return store.SaveConfig(ctx, f.config)
 }
 
 func (f *fetcher) reenable(ctx context.Context, url string) error {
 	if f.remoteURL != "" {
-		err := f.store.ReenableFeed(ctx, url)
+		store, err := f.openStore(ctx)
+		if err != nil {
+			return err
+		}
+		defer store.Close()
+		err = store.ReenableFeed(ctx, url)
 		if errors.Is(err, state.ErrFeedNotFound) {
 			return fmt.Errorf("%q: %w", url, errNoFeed)
 		}
@@ -688,14 +698,8 @@ func (f *fetcher) doInit(ctx context.Context) {
 	}
 
 	if f.store == nil {
-		storeHTTPClient := f.httpc
-		if f.remoteURL != "" {
-			storeHTTPClient = &http.Client{Timeout: 30 * time.Second}
-		}
 		f.store = state.NewStore(state.Options{
 			StateDir:             f.stateDir,
-			RemoteURL:            f.remoteURL,
-			HTTPClient:           storeHTTPClient,
 			DefaultErrorTemplate: defaultErrorTemplate,
 		})
 	}

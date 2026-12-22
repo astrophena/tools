@@ -6,6 +6,7 @@ package main
 
 import (
 	"errors"
+	"os"
 	"strings"
 	"testing"
 )
@@ -57,6 +58,13 @@ func TestRunLockLifecycle(t *testing.T) {
 	dir := t.TempDir()
 	f1 := &fetcher{stateDir: dir}
 	f2 := &fetcher{stateDir: dir}
+
+	if f1.isRunLocked() {
+		t.Fatal("expected a missing run lock to be unlocked")
+	}
+	if _, err := os.Stat(f1.runLockPath()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("probing a missing lock created it: stat returned %v", err)
+	}
 
 	release, err := f1.tryLockRun()
 	if err != nil {

@@ -15,9 +15,12 @@ Run it on a schedule.
 	$ tgfeed admin
 
 Use -dry with run to log actions without sending updates or saving feed state.
-Use -remote to read and write state through an admin API over HTTP or a Unix socket:
+Use -remote to read and write state through native Plug RPC over a WebSocket.
+An HTTP(S) base URL appends /plug; a ws(s) URL with a path selects that
+exact endpoint. An absolute filesystem path connects through a Unix socket:
 
 	$ tgfeed -remote=http://localhost:8080 edit
+	$ tgfeed -remote=wss://example.org/tgfeed/plug feeds
 	$ tgfeed -remote=/run/tgfeed/admin-socket feeds
 	$ ssh -L 8080:/run/tgfeed/admin-socket server
 

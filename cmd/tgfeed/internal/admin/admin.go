@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"net/http"
 	"sync"
 	"time"
@@ -221,11 +220,7 @@ func (s *service) getState(ctx context.Context) (map[string]tgfeed.FeedState, er
 	}
 	out := make(map[string]tgfeed.FeedState, len(st))
 	for url, f := range st {
-		if f == nil {
-			out[url] = tgfeed.FeedState{}
-			continue
-		}
-		out[url] = toRPCFeedState(f)
+		out[url] = f.RPC()
 	}
 	return out, nil
 }
@@ -234,7 +229,7 @@ func (s *service) setState(ctx context.Context, req tgfeed.SetStateRequest) erro
 	return s.withWriteLock("state", func() error {
 		st := make(map[string]*state.Feed, len(req.State))
 		for url, f := range req.State {
-			st[url] = fromRPCFeedState(f)
+			st[url] = state.FeedFromRPC(f)
 		}
 		if err := s.store.SaveState(ctx, st); err != nil {
 			return fmt.Errorf("write state: %w", err)
@@ -303,38 +298,6 @@ func (s *service) getRun(ctx context.Context, req tgfeed.GetRunRequest) (tgfeed.
 		return tgfeed.Run{}, err
 	}
 	return toRPCRun(req.StartedAtUnix, run), nil
-}
-
-func toRPCFeedState(f *state.Feed) tgfeed.FeedState {
-	return tgfeed.FeedState{
-		Disabled:              f.Disabled,
-		DisabledNotifyPending: f.DisabledNotifyPending,
-		LastUpdated:           f.LastUpdated,
-		LastModified:          f.LastModified,
-		Etag:                  f.ETag,
-		ErrorCount:            int64(f.ErrorCount),
-		LastError:             f.LastError,
-		SeenItems:             maps.Clone(f.SeenItems),
-		PendingItems:          maps.Clone(f.PendingItems),
-		FetchCount:            f.FetchCount,
-		FetchFailCount:        f.FetchFailCount,
-	}
-}
-
-func fromRPCFeedState(f tgfeed.FeedState) *state.Feed {
-	return &state.Feed{
-		Disabled:              f.Disabled,
-		DisabledNotifyPending: f.DisabledNotifyPending,
-		LastUpdated:           f.LastUpdated,
-		LastModified:          f.LastModified,
-		ETag:                  f.Etag,
-		ErrorCount:            int(f.ErrorCount),
-		LastError:             f.LastError,
-		SeenItems:             maps.Clone(f.SeenItems),
-		PendingItems:          maps.Clone(f.PendingItems),
-		FetchCount:            f.FetchCount,
-		FetchFailCount:        f.FetchFailCount,
-	}
 }
 
 func toRPCPercentileStats(p stats.PercentileStats) tgfeed.PercentileStats {

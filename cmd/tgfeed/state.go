@@ -160,8 +160,21 @@ func (f *fetcher) validateFeedFormat(ctx context.Context, fd *feed) error {
 	return nil
 }
 
+// openStore opens a remote session for one operation, never across an editor prompt.
+func (f *fetcher) openStore(ctx context.Context) (*state.Store, error) {
+	if f.remoteURL == "" {
+		return f.store, nil
+	}
+	return state.DialRemote(ctx, f.remoteURL)
+}
+
 func (f *fetcher) loadState(ctx context.Context) error {
-	snapshot, err := f.store.LoadSnapshot(ctx)
+	store, err := f.openStore(ctx)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	snapshot, err := store.LoadSnapshot(ctx)
 	if err != nil {
 		return err
 	}
@@ -256,14 +269,12 @@ func (f *fetcher) pruneFeedState(keep map[string]struct{}) {
 
 func (f *fetcher) runLockPath() string { return filepath.Join(f.stateDir, ".run.lock") }
 
-func (f *fetcher) isRunLocked() bool { return filelock.IsLocked(f.runLockPath()) }
-
 func (f *fetcher) tryLockRun() (func() error, error) {
 	lock, err := filelock.Acquire(f.runLockPath())
 	if err != nil {
 		return nil, err
 	}
-	return lock.Close, nil
+	return func() error { return releaseRunLock(lock) }, nil
 }
 
 func (f *fetcher) lockForEdit() (func() error, error) {

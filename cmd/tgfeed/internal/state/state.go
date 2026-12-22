@@ -13,16 +13,11 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
-	"net"
-	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
-	"time"
 
 	"go.astrophena.name/base/safefile"
-	"go.astrophena.name/base/version"
-	tgfeedhttp "go.astrophena.name/tools/cmd/tgfeed/internal/admin/tgfeedhttp"
+	"go.astrophena.name/tools/cmd/tgfeed/internal/admin/tgfeed"
 )
 
 // ErrFeedNotFound is returned when a feed is not present in persisted state.
@@ -37,14 +32,8 @@ type Snapshot struct {
 
 // Options configures [NewStore].
 type Options struct {
-	// StateDir is used when RemoteURL is empty.
+	// StateDir contains the local state files.
 	StateDir string
-	// RemoteURL enables remote Plug HTTP API mode.
-	// A leading "/" selects a Unix socket path.
-	RemoteURL string
-	// HTTPClient is used for remote HTTP requests.
-	// Unix socket requests use its timeout, but not its transport.
-	HTTPClient *http.Client
 	// DefaultErrorTemplate is returned when error.tmpl does not exist.
 	DefaultErrorTemplate string
 }
@@ -52,42 +41,20 @@ type Options struct {
 // Store reads and writes tgfeed persisted state.
 type Store struct {
 	opts   Options
-	client *tgfeedhttp.Client
+	client *tgfeed.Client
 }
 
-// NewStore opens local files or configures a remote Plug admin API client.
+// NewStore uses the local state files in opts.StateDir.
 func NewStore(opts Options) *Store {
-	s := &Store{opts: opts}
-	if opts.RemoteURL == "" {
-		return s
-	}
+	return &Store{opts: opts}
+}
 
-	baseURL := opts.RemoteURL
-	httpClient := opts.HTTPClient
-	if strings.HasPrefix(opts.RemoteURL, "/") {
-		timeout := 30 * time.Second
-		if opts.HTTPClient != nil && opts.HTTPClient.Timeout > 0 {
-			timeout = opts.HTTPClient.Timeout
-		}
-		baseURL = "http://unix"
-		httpClient = &http.Client{
-			Timeout: timeout,
-			Transport: &http.Transport{
-				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-					return (&net.Dialer{}).DialContext(ctx, "unix", opts.RemoteURL)
-				},
-			},
-		}
+// Close releases a remote connection. It has no effect on a local store.
+func (s *Store) Close() error {
+	if s.client == nil {
+		return nil
 	}
-
-	clientOpts := []tgfeedhttp.ClientOption{
-		tgfeedhttp.WithHeader("User-Agent", version.UserAgent()),
-	}
-	if httpClient != nil {
-		clientOpts = append(clientOpts, tgfeedhttp.WithHTTPClient(httpClient))
-	}
-	s.client = tgfeedhttp.NewClient(baseURL, clientOpts...)
-	return s
+	return s.client.Close()
 }
 
 // LoadSnapshot loads configuration, feed state, and the error template.
@@ -120,6 +87,8 @@ func (s *Store) LoadConfig(ctx context.Context) (string, error) {
 		}
 		return string(b), nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, remoteTimeout)
+	defer cancel()
 	cfg, err := s.client.GetConfig(ctx)
 	if err != nil {
 		return "", fmt.Errorf("failed to fetch config from remote: %w", formatRemoteError(err))
@@ -136,13 +105,15 @@ func (s *Store) LoadState(ctx context.Context) (map[string]*Feed, error) {
 		}
 		return UnmarshalStateMap(b)
 	}
+	ctx, cancel := context.WithTimeout(ctx, remoteTimeout)
+	defer cancel()
 	remoteState, err := s.client.GetState(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to fetch state from remote: %w", formatRemoteError(err))
 	}
 	out := make(map[string]*Feed, len(remoteState))
 	for url, f := range remoteState {
-		out[url] = fromHTTPFeedState(f)
+		out[url] = FeedFromRPC(f)
 	}
 	return out, nil
 }
@@ -156,6 +127,8 @@ func (s *Store) LoadErrorTemplate(ctx context.Context) (string, error) {
 		}
 		return cmp.Or(string(b), s.opts.DefaultErrorTemplate), nil
 	}
+	ctx, cancel := context.WithTimeout(ctx, remoteTimeout)
+	defer cancel()
 	tmpl, err := s.client.GetErrorTemplate(ctx)
 	if err != nil {
 		return "", fmt.Errorf("failed to fetch error template from remote: %w", formatRemoteError(err))
@@ -172,15 +145,13 @@ func (s *Store) SaveState(ctx context.Context, stateMap map[string]*Feed) error 
 		}
 		return s.SaveStateJSON(ctx, b)
 	}
-	remoteState := make(map[string]tgfeedhttp.FeedState, len(stateMap))
+	remoteState := make(map[string]tgfeed.FeedState, len(stateMap))
 	for url, f := range stateMap {
-		if f == nil {
-			remoteState[url] = tgfeedhttp.FeedState{}
-			continue
-		}
-		remoteState[url] = toHTTPFeedState(f)
+		remoteState[url] = f.RPC()
 	}
-	if err := s.client.SetState(ctx, tgfeedhttp.SetStateRequest{State: remoteState}); err != nil {
+	ctx, cancel := context.WithTimeout(ctx, remoteTimeout)
+	defer cancel()
+	if err := s.client.SetState(ctx, tgfeed.SetStateRequest{State: remoteState}); err != nil {
 		return fmt.Errorf("failed to save state to remote: %w", formatRemoteError(err))
 	}
 	return nil
@@ -203,7 +174,9 @@ func (s *Store) SaveConfig(ctx context.Context, config string) error {
 	if s.client == nil {
 		return safefile.WriteFile(filepath.Join(s.opts.StateDir, "config.star"), []byte(config), 0o600)
 	}
-	if err := s.client.SetConfig(ctx, tgfeedhttp.SetConfigRequest{Content: config}); err != nil {
+	ctx, cancel := context.WithTimeout(ctx, remoteTimeout)
+	defer cancel()
+	if err := s.client.SetConfig(ctx, tgfeed.SetConfigRequest{Content: config}); err != nil {
 		return fmt.Errorf("failed to save config to remote: %w", formatRemoteError(err))
 	}
 	return nil
@@ -214,7 +187,9 @@ func (s *Store) SaveErrorTemplate(ctx context.Context, content string) error {
 	if s.client == nil {
 		return safefile.WriteFile(filepath.Join(s.opts.StateDir, "error.tmpl"), []byte(content), 0o600)
 	}
-	if err := s.client.SetErrorTemplate(ctx, tgfeedhttp.SetErrorTemplateRequest{Content: content}); err != nil {
+	ctx, cancel := context.WithTimeout(ctx, remoteTimeout)
+	defer cancel()
+	if err := s.client.SetErrorTemplate(ctx, tgfeed.SetErrorTemplateRequest{Content: content}); err != nil {
 		return fmt.Errorf("failed to save error template to remote: %w", formatRemoteError(err))
 	}
 	return nil
@@ -234,11 +209,13 @@ func (s *Store) ReenableFeed(ctx context.Context, url string) error {
 		feedState.Reenable()
 		return s.SaveState(ctx, st)
 	}
-	err := s.client.ReenableFeed(ctx, tgfeedhttp.ReenableFeedRequest{URL: url})
+	ctx, cancel := context.WithTimeout(ctx, remoteTimeout)
+	defer cancel()
+	err := s.client.ReenableFeed(ctx, tgfeed.ReenableFeedRequest{URL: url})
 	if err == nil {
 		return nil
 	}
-	if _, ok := errors.AsType[*tgfeedhttp.NotFound](err); ok {
+	if _, ok := errors.AsType[*tgfeed.NotFound](err); ok {
 		return ErrFeedNotFound
 	}
 	return fmt.Errorf("failed to reenable feed on remote: %w", formatRemoteError(err))
@@ -263,23 +240,24 @@ func UnmarshalStateMap(b []byte) (map[string]*Feed, error) {
 }
 
 func formatRemoteError(err error) error {
-	if e, ok := errors.AsType[*tgfeedhttp.Conflict](err); ok && e.Message != "" {
+	if e, ok := errors.AsType[*tgfeed.Conflict](err); ok && e.Message != "" {
 		return errors.New(e.Message)
 	}
-	if e, ok := errors.AsType[*tgfeedhttp.InvalidInput](err); ok && e.Message != "" {
+	if e, ok := errors.AsType[*tgfeed.InvalidInput](err); ok && e.Message != "" {
 		return errors.New(e.Message)
 	}
-	if e, ok := errors.AsType[*tgfeedhttp.NotFound](err); ok && e.Message != "" {
-		return errors.New(e.Message)
-	}
-	if e, ok := errors.AsType[*tgfeedhttp.HTTPError](err); ok && e.Message != "" {
+	if e, ok := errors.AsType[*tgfeed.NotFound](err); ok && e.Message != "" {
 		return errors.New(e.Message)
 	}
 	return err
 }
 
-func toHTTPFeedState(f *Feed) tgfeedhttp.FeedState {
-	return tgfeedhttp.FeedState{
+// RPC returns a wire representation of the feed. A nil feed encodes as an empty record.
+func (f *Feed) RPC() tgfeed.FeedState {
+	if f == nil {
+		return tgfeed.FeedState{}
+	}
+	return tgfeed.FeedState{
 		Disabled:              f.Disabled,
 		DisabledNotifyPending: f.DisabledNotifyPending,
 		LastUpdated:           f.LastUpdated,
@@ -294,7 +272,8 @@ func toHTTPFeedState(f *Feed) tgfeedhttp.FeedState {
 	}
 }
 
-func fromHTTPFeedState(f tgfeedhttp.FeedState) *Feed {
+// FeedFromRPC converts an admin RPC record to local feed state.
+func FeedFromRPC(f tgfeed.FeedState) *Feed {
 	return &Feed{
 		Disabled:              f.Disabled,
 		DisabledNotifyPending: f.DisabledNotifyPending,
