@@ -16,6 +16,7 @@ EnvironmentFile=/etc/tgfeed/secrets.env
 
 # Run as a transient, unprivileged user.
 User=tgfeed
+# DynamicUser also implies RestrictSUIDSGID=yes.
 DynamicUser=yes
 
 # Allocate a directory for tgfeed's state.
@@ -71,7 +72,6 @@ MemoryDenyWriteExecute=yes
 RemoveIPC=yes
 UMask=0077
 LockPersonality=yes
-RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 
 # Filter dangerous system calls. This denylist blocks groups of syscalls

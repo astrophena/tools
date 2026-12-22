@@ -13,9 +13,9 @@ ExecStart=/srv/starlet/current/bin/starlet \
 EnvironmentFile=/etc/starlet/secrets.env
 Environment="DATABASE_PATH=/var/lib/starlet/store.json"
 Environment="LLM_USAGE_PATH=/var/lib/starlet/llm-usage.json"
-WorkingDirectory=/var/lib/starlet
 
 User=starlet
+# DynamicUser also implies RestrictSUIDSGID=yes.
 DynamicUser=yes
 StateDirectory=starlet
 
@@ -49,7 +49,6 @@ RemoveIPC=yes
 KeyringMode=private
 UMask=0077
 LockPersonality=yes
-RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=~@clock @cpu-emulation @debug @module @mount @obsolete @privileged @raw-io @reboot @resources @swap
