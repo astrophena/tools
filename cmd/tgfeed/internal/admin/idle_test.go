@@ -8,13 +8,16 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"strconv"
 	"testing"
 	"testing/synctest"
 	"time"
 )
 
 func TestTracker(t *testing.T) {
-	t.Setenv("LISTEN_PID", "1")
+	t.Setenv("LISTEN_PID", strconv.Itoa(os.Getpid()))
+	t.Setenv("LISTEN_FDS", "1")
 	t.Setenv("EXIT_IDLE_TIME", "1m")
 
 	synctest.Test(t, func(t *testing.T) {

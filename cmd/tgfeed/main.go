@@ -16,7 +16,9 @@ import (
 	"log"
 	"log/slog"
 	"math/rand/v2"
+	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,9 +28,11 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"go.astrophena.name/base/cli"
+	"go.astrophena.name/base/filelock"
 	"go.astrophena.name/base/logger"
 	"go.astrophena.name/base/syncx"
 	"go.astrophena.name/base/tgbot"
@@ -125,6 +129,9 @@ func (f *fetcher) Run(ctx context.Context) error {
 	if len(env.Args) == 0 {
 		return fmt.Errorf("%w: command is required, see -help for usage", cli.ErrInvalidArgs)
 	}
+	if f.remoteURL != "" && (env.Args[0] == "admin" || env.Args[0] == "run") {
+		return fmt.Errorf("%w: -remote cannot be used with %q", cli.ErrInvalidArgs, env.Args[0])
+	}
 	if f.needsLocalStateDir(env.Args[0]) {
 		if err := os.MkdirAll(f.stateDir, 0o700); err != nil {
 			return err
@@ -150,6 +157,7 @@ func (f *fetcher) Run(ctx context.Context) error {
 				return err
 			},
 			IsRunLocked: f.isRunLocked,
+			LockRun:     f.tryLockRun,
 		})
 	case "feeds":
 		return f.listFeeds(ctx, env.Stdout)
@@ -216,13 +224,15 @@ func (f *fetcher) run(ctx context.Context) error {
 		return fmt.Errorf("loading state failed: %w", err)
 	}
 
-	for _, fd := range f.feeds {
-		if fdState, ok := f.existingFeedState(fd.url); ok && fdState.DisabledNotifyPending {
-			err := disabledFeedError(fd.url, fdState.ErrorCount, nil)
-			if nErr := f.errNotify(ctx, err); nErr != nil {
-				f.slog.Warn("failed to send pending error notification", "feed", fd.url, "error", nErr)
-			} else {
-				fdState.DisabledNotifyPending = false
+	if !f.dry {
+		for _, fd := range f.feeds {
+			if fdState, ok := f.existingFeedState(fd.url); ok && fdState.DisabledNotifyPending {
+				err := disabledFeedError(fd.url, fdState.ErrorCount, nil)
+				if nErr := f.errNotify(ctx, err); nErr != nil {
+					f.slog.Warn("failed to send pending error notification", "feed", fd.url, "error", nErr)
+				} else {
+					fdState.DisabledNotifyPending = false
+				}
 			}
 		}
 	}
@@ -239,6 +249,9 @@ func (f *fetcher) run(ctx context.Context) error {
 
 	fetchWg := syncx.NewLimitedWaitGroup(fetchConcurrencyLimit)
 	for _, fd := range shuffleFeeds(f.feeds) {
+		if ctx.Err() != nil {
+			break
+		}
 		fetchWg.Go(func() {
 			f.runFeedFetch(ctx, fd, enqueue)
 		})
@@ -313,17 +326,19 @@ func (f *fetcher) run(ctx context.Context) error {
 }
 
 func (f *fetcher) deliverUpdates(ctx context.Context, updates []*update) error {
-	baseCtx := context.WithoutCancel(ctx)
-	var (
-		deliveryCtx context.Context
-		cancel      context.CancelFunc
-	)
-	if deadline, ok := ctx.Deadline(); ok {
-		deliveryCtx, cancel = context.WithDeadline(baseCtx, deadline.Add(deliveryDrainTimeout))
-	} else {
-		deliveryCtx, cancel = context.WithTimeout(baseCtx, deliveryDrainTimeout)
-	}
+	deliveryCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancel()
+
+	var drainTimer atomic.Pointer[time.Timer]
+	stop := context.AfterFunc(ctx, func() {
+		drainTimer.Store(time.AfterFunc(deliveryDrainTimeout, cancel))
+	})
+	defer func() {
+		stop()
+		if t := drainTimer.Load(); t != nil {
+			t.Stop()
+		}
+	}()
 
 	errs := make([]error, len(updates))
 	wg := syncx.NewLimitedWaitGroup(sendConcurrencyLimit)
@@ -339,11 +354,11 @@ func (f *fetcher) deliverUpdates(ctx context.Context, updates []*update) error {
 func (f *fetcher) runFeedFetch(ctx context.Context, fd *feed, enqueue func(*update)) {
 	var retries int
 	for {
-		shouldRetry, retryIn := f.fetch(ctx, fd, enqueue)
+		shouldRetry, rateLimited, retryIn, cause := f.fetch(ctx, fd, enqueue)
 		if !shouldRetry {
 			break
 		}
-		if !f.retryFeedFetch(ctx, fd, retries, retryIn) {
+		if !f.retryFeedFetch(ctx, fd, retries, retryIn, rateLimited, cause) {
 			break
 		}
 		retries++
@@ -356,9 +371,16 @@ func (f *fetcher) runFeedFetch(ctx context.Context, fd *feed, enqueue func(*upda
 	}
 }
 
-func (f *fetcher) retryFeedFetch(ctx context.Context, fd *feed, retries int, retryIn time.Duration) bool {
+func (f *fetcher) retryFeedFetch(ctx context.Context, fd *feed, retries int, retryIn time.Duration, rateLimited bool, cause error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	if retries >= retryLimit {
-		f.handleFetchFailure(ctx, fd.url, fmt.Errorf("retry limit exceeded after %d retries", retries))
+		err := fmt.Errorf("retry limit exceeded after %d retries", retries)
+		if cause != nil {
+			err = fmt.Errorf("retry limit exceeded after %d retries: %w", retries, cause)
+		}
+		f.handleFetchFailure(ctx, fd.url, err)
 		return false
 	}
 	if retryIn > maxRetryTime {
@@ -375,7 +397,9 @@ func (f *fetcher) retryFeedFetch(ctx context.Context, fd *feed, retries int, ret
 		s.FetchRetriesTotal++
 		s.BackoffSleepTotal += retryIn
 		s.FeedStats(fd.url).Retries++
-		s.SpecialRateLimitRetries++
+		if rateLimited {
+			s.SpecialRateLimitRetries++
+		}
 	})
 	f.slog.Warn("retrying feed",
 		"feed", fd.url,
@@ -458,11 +482,12 @@ func (f *fetcher) edit(ctx context.Context) error {
 	if editor == "" {
 		return errNoEditor
 	}
-
-	editorPath, err := exec.LookPath(editor)
+	editorParts := strings.Fields(editor)
+	editorPath, err := exec.LookPath(editorParts[0])
 	if err != nil {
 		return fmt.Errorf("invalid EDITOR %q: %w", editor, err)
 	}
+	editorArgs := editorParts[1:]
 
 	if err := f.loadState(ctx); err != nil {
 		return err
@@ -481,8 +506,9 @@ func (f *fetcher) edit(ctx context.Context) error {
 		return err
 	}
 
+	stdin := bufio.NewReader(env.Stdin)
 	for {
-		cmd := exec.Command(editorPath, tmpfile.Name())
+		cmd := exec.Command(editorPath, append(slices.Clone(editorArgs), tmpfile.Name())...)
 		cmd.Stdin = env.Stdin
 		cmd.Stdout = env.Stdout
 		cmd.Stderr = env.Stderr
@@ -501,14 +527,14 @@ func (f *fetcher) edit(ctx context.Context) error {
 
 		f.logf("You've made these changes:")
 		f.logf("%s", diff.Diff("old", []byte(f.config), "new", edited))
-		if !f.ask("Do you want to save?", env.Stdin, env.Stdout) {
+		if !f.ask("Do you want to save?", stdin, env.Stdout) {
 			return nil
 		}
 
 		_, err = f.parseConfig(ctx, string(edited))
 		if err != nil {
 			f.logf("Invalid config.star: %v", err)
-			if f.ask("Do you want to try editing again?", env.Stdin, env.Stdout) {
+			if f.ask("Do you want to try editing again?", stdin, env.Stdout) {
 				continue
 			}
 			return err
@@ -518,10 +544,30 @@ func (f *fetcher) edit(ctx context.Context) error {
 		break
 	}
 
+	if f.remoteURL == "" {
+		release, err := f.tryLockRun()
+		if err != nil {
+			if errors.Is(err, filelock.ErrLocked) {
+				return fmt.Errorf("%w: lock file exists at %s", errAlreadyRunning, f.runLockPath())
+			}
+			return err
+		}
+		defer release()
+	}
 	return f.store.SaveConfig(ctx, f.config)
 }
 
 func (f *fetcher) reenable(ctx context.Context, url string) error {
+	if f.remoteURL == "" {
+		release, err := f.tryLockRun()
+		if err != nil {
+			if errors.Is(err, filelock.ErrLocked) {
+				return fmt.Errorf("%w: lock file exists at %s", errAlreadyRunning, f.runLockPath())
+			}
+			return err
+		}
+		defer release()
+	}
 	if err := f.loadState(ctx); err != nil {
 		return err
 	}
@@ -535,8 +581,7 @@ func (f *fetcher) reenable(ctx context.Context, url string) error {
 	return f.saveFeedState(ctx)
 }
 
-func (f *fetcher) ask(prompt string, stdin io.Reader, stdout io.Writer) bool {
-	r := bufio.NewReader(stdin)
+func (f *fetcher) ask(prompt string, r *bufio.Reader, stdout io.Writer) bool {
 	for {
 		fmt.Fprintf(stdout, "%s (y/n): ", prompt)
 		input, err := r.ReadString('\n')
@@ -569,6 +614,45 @@ func disabledFeedError(url string, attempts int, cause error) error {
 	return fmt.Errorf("fetching feed %q failed after %d previous attempts: feed was disabled, to reenable it run 'tgfeed reenable %q'", url, attempts, url)
 }
 
+func newFeedHTTPClient() *http.Client {
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+		Control:   rejectPrivateIP,
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.DialContext = dialer.DialContext
+	return &http.Client{
+		Timeout:   60 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return fmt.Errorf("redirect to unsupported scheme %q", req.URL.Scheme)
+			}
+			return nil
+		},
+	}
+}
+
+func rejectPrivateIP(_, address string, _ syscall.RawConn) error {
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return err
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return err
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
+		return fmt.Errorf("refusing connection to non-public address %s", addr)
+	}
+	return nil
+}
+
 func (f *fetcher) doInit(ctx context.Context) {
 	env := cli.GetEnv(ctx)
 	if f.logf == nil {
@@ -576,9 +660,7 @@ func (f *fetcher) doInit(ctx context.Context) {
 	}
 
 	if f.httpc == nil {
-		f.httpc = &http.Client{
-			Timeout: 60 * time.Second,
-		}
+		f.httpc = newFeedHTTPClient()
 	}
 	f.fp = gofeed.NewParser()
 
@@ -597,10 +679,14 @@ func (f *fetcher) doInit(ctx context.Context) {
 	}
 
 	if f.store == nil {
+		storeHTTPClient := f.httpc
+		if f.remoteURL != "" {
+			storeHTTPClient = &http.Client{Timeout: 30 * time.Second}
+		}
 		f.store = state.NewStore(state.Options{
 			StateDir:             f.stateDir,
 			RemoteURL:            f.remoteURL,
-			HTTPClient:           f.httpc,
+			HTTPClient:           storeHTTPClient,
 			DefaultErrorTemplate: defaultErrorTemplate,
 		})
 	}

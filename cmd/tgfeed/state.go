@@ -57,12 +57,21 @@ func newFeedBuiltin(feeds *[]*feed) *starlark.Builtin {
 	})
 }
 
+const (
+	maxConfigExecutionSteps = 10_000_000
+	configEvalTimeout       = 10 * time.Second
+)
+
 func (f *fetcher) parseConfig(ctx context.Context, config string) ([]*feed, error) {
+	evalCtx, cancel := context.WithTimeout(ctx, configEvalTimeout)
+	defer cancel()
+
 	var feeds []*feed
 	intr := &interpreter.Interpreter{
 		Predeclared: starlark.StringDict{
 			"feed": newFeedBuiltin(&feeds),
 		},
+		MaxExecutionSteps: maxConfigExecutionSteps,
 		Packages: map[string]interpreter.Loader{
 			interpreter.MainPkg: interpreter.MemoryLoader(map[string]string{
 				"config.star": config,
@@ -72,23 +81,24 @@ func (f *fetcher) parseConfig(ctx context.Context, config string) ([]*feed, erro
 			f.slog.Info(message, "file", file, "line", line)
 		},
 	}
-	if err := intr.Init(ctx); err != nil {
+	if err := intr.Init(evalCtx); err != nil {
 		return nil, err
 	}
-	if _, err := intr.LoadModule(ctx, interpreter.MainPkg, "config.star"); err != nil {
+	if _, err := intr.LoadModule(evalCtx, interpreter.MainPkg, "config.star"); err != nil {
 		return nil, err
 	}
 
 	seenURLs := make(map[string]struct{}, len(feeds))
 	for _, fd := range feeds {
-		if _, err := url.Parse(fd.url); err != nil {
+		u, err := url.Parse(fd.url)
+		if err != nil || !validFeedURL(u) {
 			return nil, fmt.Errorf("invalid URL %q of feed %q", fd.url, fd.title)
 		}
 		if _, seen := seenURLs[fd.url]; seen {
 			return nil, fmt.Errorf("duplicate feed URL %q", fd.url)
 		}
 		seenURLs[fd.url] = struct{}{}
-		if err := f.validateFeedFormat(fd); err != nil {
+		if err := f.validateFeedFormat(evalCtx, fd); err != nil {
 			return nil, err
 		}
 	}
@@ -96,7 +106,19 @@ func (f *fetcher) parseConfig(ctx context.Context, config string) ([]*feed, erro
 	return feeds, nil
 }
 
-func (f *fetcher) validateFeedFormat(fd *feed) error {
+func validFeedURL(u *url.URL) bool {
+	if u.Host == "" {
+		return false
+	}
+	switch u.Scheme {
+	case "http", "https", "tgfeed":
+		return true
+	default:
+		return false
+	}
+}
+
+func (f *fetcher) validateFeedFormat(ctx context.Context, fd *feed) error {
 	if fd.format == nil {
 		return nil
 	}
@@ -128,7 +150,7 @@ func (f *fetcher) validateFeedFormat(fd *feed) error {
 	}
 	items, _ := format.BuildFormatInput(u)
 
-	value, err := format.CallStarlarkFormatter(fd.format, items, func(msg string) { f.slog.Info(msg) })
+	value, err := format.CallStarlarkFormatter(ctx, fd.format, items, func(msg string) { f.slog.Info(msg) })
 	if err != nil {
 		return fmt.Errorf("format() for feed %q failed: %w", fd.url, err)
 	}
@@ -254,3 +276,11 @@ func (f *fetcher) releaseRunLock() error {
 }
 
 func (f *fetcher) isRunLocked() bool { return filelock.IsLocked(f.runLockPath()) }
+
+func (f *fetcher) tryLockRun() (func() error, error) {
+	lock, err := filelock.Acquire(f.runLockPath())
+	if err != nil {
+		return nil, err
+	}
+	return lock.Close, nil
+}

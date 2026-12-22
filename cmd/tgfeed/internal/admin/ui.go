@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"go.astrophena.name/base/web"
@@ -185,26 +186,32 @@ func (u *ui) handleSaveErrorTemplate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (u *ui) handleSaveAll(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseForm(); err != nil {
-		web.RespondError(w, r, fmt.Errorf("%w: invalid form payload", web.ErrBadRequest))
+	if !parseAdminForm(w, r) {
 		return
 	}
 	p := u.configurationPage(r.Context(), "Nothing to save")
 
 	jobs, successes := 0, 0
 	saveField := func(name string, ed *components.EditorProps, save func(context.Context, string) error) {
+		if ed.Error != "" {
+			return
+		}
 		values := r.Form[name]
-		if len(values) == 0 || values[0] == ed.Baseline {
+		if len(values) == 0 {
+			return
+		}
+		val := normalizeLineEndings(values[0])
+		if val == normalizeLineEndings(ed.Baseline) {
 			return
 		}
 		jobs++
-		ed.Value = values[0]
-		if err := save(r.Context(), values[0]); err != nil {
+		ed.Value = val
+		if err := save(r.Context(), val); err != nil {
 			ed.Error = err.Error()
 			return
 		}
 		successes++
-		ed.Baseline = values[0]
+		ed.Baseline = val
 		ed.Error = ""
 	}
 
@@ -275,8 +282,7 @@ func errorTemplateEditorProps(value, baseline string, err error) components.Edit
 }
 
 func formValue(w http.ResponseWriter, r *http.Request, key string) (string, bool) {
-	if err := r.ParseForm(); err != nil {
-		web.RespondError(w, r, fmt.Errorf("%w: invalid form payload", web.ErrBadRequest))
+	if !parseAdminForm(w, r) {
 		return "", false
 	}
 	values, ok := r.Form[key]
@@ -284,5 +290,20 @@ func formValue(w http.ResponseWriter, r *http.Request, key string) (string, bool
 		web.RespondError(w, r, fmt.Errorf("%w: missing %q form value", web.ErrBadRequest, key))
 		return "", false
 	}
-	return values[0], true
+	return normalizeLineEndings(values[0]), true
 }
+
+func parseAdminForm(w http.ResponseWriter, r *http.Request) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxAdminBodyBytes)
+	if err := r.ParseForm(); err != nil {
+		if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+			web.RespondError(w, r, web.StatusErr(http.StatusRequestEntityTooLarge))
+			return false
+		}
+		web.RespondError(w, r, fmt.Errorf("%w: invalid form payload", web.ErrBadRequest))
+		return false
+	}
+	return true
+}
+
+func normalizeLineEndings(s string) string { return strings.ReplaceAll(s, "\r\n", "\n") }

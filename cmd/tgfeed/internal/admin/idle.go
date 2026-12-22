@@ -8,6 +8,7 @@ import (
 	"context"
 	"net/http"
 	"os"
+	"strconv"
 	"sync/atomic"
 	"time"
 )
@@ -17,6 +18,7 @@ const idleCheckInterval = 30 * time.Second
 // tracker cancels the admin server after a period without requests.
 type tracker struct {
 	lastActivity atomic.Int64
+	inFlight     atomic.Int64
 	exitIdleTime time.Duration
 	cancel       context.CancelFunc
 }
@@ -33,7 +35,7 @@ func newTracker(cancel context.CancelFunc) *tracker {
 		exitIdleTime: exitIdleTime,
 		cancel:       cancel,
 	}
-	t.lastActivity.Store(time.Now().Unix())
+	t.lastActivity.Store(time.Now().UnixNano())
 	return t
 }
 
@@ -42,13 +44,22 @@ func isSocketActivated() bool {
 		return true
 	}
 	// See https://man.archlinux.org/man/sd_listen_fds.3.en#ENVIRONMENT
-	return os.Getenv("LISTEN_PID") != ""
+	if os.Getenv("LISTEN_PID") != strconv.Itoa(os.Getpid()) {
+		return false
+	}
+	fds, err := strconv.Atoi(os.Getenv("LISTEN_FDS"))
+	return err == nil && fds > 0
 }
 
-// handler records activity before serving the request.
+// handler records activity across the lifetime of each request.
 func (t *tracker) handler(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.lastActivity.Store(time.Now().Unix())
+		t.inFlight.Add(1)
+		t.lastActivity.Store(time.Now().UnixNano())
+		defer func() {
+			t.lastActivity.Store(time.Now().UnixNano())
+			t.inFlight.Add(-1)
+		}()
 		next.ServeHTTP(w, r)
 	})
 }
@@ -60,7 +71,7 @@ func (t *tracker) run(ctx context.Context) {
 	for {
 		select {
 		case <-ticker.C:
-			if time.Since(time.Unix(t.lastActivity.Load(), 0)) > t.exitIdleTime {
+			if t.inFlight.Load() == 0 && time.Since(time.Unix(0, t.lastActivity.Load())) > t.exitIdleTime {
 				t.cancel()
 				return
 			}

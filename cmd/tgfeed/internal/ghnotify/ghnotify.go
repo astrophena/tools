@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -19,8 +20,11 @@ import (
 	"go.astrophena.name/base/web"
 )
 
+const maxResponseBytes = 10 << 20
+
 // Handler serves GitHub notifications for token.
-func Handler(token string, logger *slog.Logger, client *http.Client) http.Handler {
+// When dry is true, ignored notifications are not marked as done.
+func Handler(token string, logger *slog.Logger, client *http.Client, dry bool) http.Handler {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
@@ -28,6 +32,7 @@ func Handler(token string, logger *slog.Logger, client *http.Client) http.Handle
 		token:  token,
 		logger: logger,
 		client: client,
+		dry:    dry,
 	}
 }
 
@@ -35,6 +40,7 @@ type handler struct {
 	token  string
 	logger *slog.Logger
 	client *http.Client
+	dry    bool
 }
 
 type notification struct {
@@ -79,8 +85,16 @@ func githubHeaders(token string) map[string]string {
 	}
 }
 
+func tokenScrubber(token string) *strings.Replacer {
+	if token == "" {
+		return nil
+	}
+	return strings.NewReplacer(token, "REDACTED")
+}
+
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	headers := githubHeaders(h.token)
+	scrubber := tokenScrubber(h.token)
 
 	var allNotifications []notification
 	for page := 1; page <= 10; page++ {
@@ -116,15 +130,22 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 
-		b, err := io.ReadAll(res.Body)
+		b, err := io.ReadAll(io.LimitReader(res.Body, maxResponseBytes+1))
 		res.Body.Close()
 		if err != nil {
 			web.RespondJSONError(w, r, err)
 			return
 		}
+		if len(b) > maxResponseBytes {
+			web.RespondJSONError(w, r, fmt.Errorf("notifications response exceeds %d bytes", maxResponseBytes))
+			return
+		}
 
 		if res.StatusCode != http.StatusOK {
-			web.RespondJSONError(w, r, fmt.Errorf("want 200, got %d: %s", res.StatusCode, b))
+			if retryAfter := res.Header.Get("Retry-After"); retryAfter != "" {
+				w.Header().Set("Retry-After", retryAfter)
+			}
+			web.RespondJSONError(w, r, fmt.Errorf("%w: %s", web.StatusErr(res.StatusCode), b))
 			return
 		}
 
@@ -166,12 +187,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			slog.String("title", n.Subject.Title),
 		)
 
-		if n.Subject.Type == "PullRequest" && n.Subject.URL != "" {
+		if n.Subject.Type == "PullRequest" && strings.HasPrefix(n.Subject.URL, ghAPI+"/") {
 			pr, err := request.Make[pullRequest](r.Context(), request.Params{
-				URL:        n.Subject.URL,
-				Headers:    headers,
-				HTTPClient: h.client,
-				Scrubber:   strings.NewReplacer(h.token, "REDACTED"),
+				URL:              n.Subject.URL,
+				Headers:          headers,
+				HTTPClient:       h.client,
+				Scrubber:         scrubber,
+				MaxResponseBytes: maxResponseBytes,
 			})
 			switch {
 			case err != nil:
@@ -189,16 +211,20 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		url := rewriteURL(n.Subject.URL)
-		if url == "" {
-			url = n.Repository.HTMLURL
+		itemURL := rewriteURL(n.Subject.URL)
+		if itemURL == "" {
+			itemURL = n.Repository.HTMLURL
 		}
 		if n.Reason == "ci_activity" {
-			url = n.Repository.HTMLURL + "/actions"
+			itemURL = n.Repository.HTMLURL + "/actions"
+		}
+		itemID := n.ID
+		if !n.UpdatedAt.IsZero() {
+			itemID = n.ID + ":" + n.UpdatedAt.UTC().Format(time.RFC3339)
 		}
 		item := feedItem{
-			ID:            n.ID,
-			URL:           url,
+			ID:            itemID,
+			URL:           itemURL,
 			Title:         fmt.Sprintf("%s: %s", n.Repository.FullName, n.Subject.Title),
 			ContentText:   fmt.Sprintf("%s (%s)", n.Subject.Title, n.Reason),
 			DatePublished: n.UpdatedAt,
@@ -213,10 +239,12 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		HomePageURL: "https://github.com",
 		Items:       items,
 	}
-	// Ignored notifications can be marked read immediately.
-	if err := MarkAsDone(r.Context(), h.token, h.client, ignoredIDs); err != nil {
-		web.RespondJSONError(w, r, fmt.Errorf("mark ignored notifications as done: %w", err))
-		return
+	if !h.dry {
+		// Ignored notifications can be marked read immediately.
+		if err := MarkAsDone(r.Context(), h.token, h.client, ignoredIDs); err != nil {
+			web.RespondJSONError(w, r, fmt.Errorf("mark ignored notifications as done: %w", err))
+			return
+		}
 	}
 
 	web.RespondJSON(w, feed)
@@ -225,14 +253,15 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // MarkAsDone marks GitHub notification threads as read after delivery succeeds.
 func MarkAsDone(ctx context.Context, token string, client *http.Client, ids []string) error {
 	headers := githubHeaders(token)
-	var scrubber *strings.Replacer
-	if token != "" {
-		scrubber = strings.NewReplacer(token, "REDACTED")
-	}
+	scrubber := tokenScrubber(token)
 	for _, id := range ids {
+		threadID, _, _ := strings.Cut(id, ":")
+		if threadID == "" {
+			continue
+		}
 		_, err := request.Make[request.IgnoreResponse](ctx, request.Params{
 			Method:         http.MethodDelete,
-			URL:            fmt.Sprintf("%s/notifications/threads/%s", ghAPI, id),
+			URL:            fmt.Sprintf("%s/notifications/threads/%s", ghAPI, url.PathEscape(threadID)),
 			Headers:        headers,
 			WantStatusCode: http.StatusNoContent,
 			HTTPClient:     client,

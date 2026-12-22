@@ -7,17 +7,21 @@ package format
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"net/url"
 	"strings"
 
 	"go.astrophena.name/base/tgbot"
+	"go.astrophena.name/base/tgmarkup"
 	"go.astrophena.name/tools/internal/starlark/go2star"
 
 	"github.com/mmcdole/gofeed"
 	"go.starlark.net/starlark"
 	"go.starlark.net/starlarkstruct"
 )
+
+const maxFormatterSteps = 1_000_000
 
 // Feed carries formatting-relevant feed metadata.
 type Feed struct {
@@ -81,17 +85,25 @@ func BuildFormatInput(u Update) (starlark.Value, string) {
 	return ItemToStarlark(item), cmp.Or(item.Title, item.Link)
 }
 
-// CallStarlarkFormatter evaluates the feed format function.
+// CallStarlarkFormatter evaluates the feed format function with context
+// cancellation and an execution step limit.
 // Parse the returned value with [ParseFormattedMessage].
-func CallStarlarkFormatter(formatFn *starlark.Function, items starlark.Value, print func(msg string)) (starlark.Value, error) {
-	return starlark.Call(
-		&starlark.Thread{
-			Print: func(_ *starlark.Thread, msg string) { print(msg) },
-		},
-		formatFn,
-		starlark.Tuple{items},
-		nil,
-	)
+func CallStarlarkFormatter(ctx context.Context, formatFn *starlark.Function, items starlark.Value, print func(msg string)) (starlark.Value, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	th := &starlark.Thread{
+		Print: func(_ *starlark.Thread, msg string) { print(msg) },
+	}
+	th.SetMaxExecutionSteps(maxFormatterSteps)
+	stop := context.AfterFunc(ctx, func() { th.Cancel(ctx.Err().Error()) })
+	defer stop()
+
+	val, err := starlark.Call(th, formatFn, starlark.Tuple{items}, nil)
+	if canceled := ctx.Err(); canceled != nil {
+		return nil, canceled
+	}
+	return val, err
 }
 
 // ParseFormattedMessage decodes a string or a (text, keyboard?, media?) tuple.
@@ -99,6 +111,12 @@ func CallStarlarkFormatter(formatFn *starlark.Function, items starlark.Value, pr
 func ParseFormattedMessage(v starlark.Value) (Rendered, error) {
 	switch val := v.(type) {
 	case starlark.String:
+		if val.GoString() == "" {
+			return Rendered{}, &ValidationError{
+				Reason: "empty_title",
+				Field:  "title",
+			}
+		}
 		return Rendered{Text: val.GoString()}, nil
 	case starlark.Tuple:
 		if len(val) < 1 || len(val) > 3 {
@@ -223,13 +241,25 @@ func stringField(dict *starlark.Dict, key string) string {
 	return s
 }
 
+var markdownLinkReplacer = strings.NewReplacer(
+	"(", "%28",
+	")", "%29",
+	" ", "%20",
+	"\t", "%09",
+	"\n", "%0A",
+	"\r", "%0D",
+)
+
+func escapeMarkdownURL(raw string) string { return markdownLinkReplacer.Replace(raw) }
+
 // DefaultUpdateMessage renders a message for feeds without a custom formatter.
 func DefaultUpdateMessage(u Update, defaultTitle, messageTemplate string) Rendered {
 	if u.Feed.Digest {
 		var msg strings.Builder
-		fmt.Fprintf(&msg, "<b>%s</b>\n\n", defaultTitle)
+		fmt.Fprintf(&msg, "**%s**\n\n", tgmarkup.Escape(defaultTitle))
 		for _, item := range u.Items {
-			fmt.Fprintf(&msg, "• <a href=%q>%s</a>\n", item.Link, cmp.Or(item.Title, item.Link))
+			title := tgmarkup.Escape(cmp.Or(item.Title, item.Link))
+			fmt.Fprintf(&msg, "• [%s](%s)\n", title, escapeMarkdownURL(item.Link))
 		}
 		return Rendered{
 			Text:               msg.String(),
@@ -238,7 +268,7 @@ func DefaultUpdateMessage(u Update, defaultTitle, messageTemplate string) Render
 	}
 
 	item := u.Items[0]
-	msg := fmt.Sprintf(messageTemplate, defaultTitle, item.Link)
+	msg := fmt.Sprintf(messageTemplate, tgmarkup.Escape(defaultTitle), escapeMarkdownURL(item.Link))
 	if parsed, err := url.Parse(item.Link); err == nil {
 		switch parsed.Hostname() {
 		case "t.me":
@@ -246,7 +276,9 @@ func DefaultUpdateMessage(u Update, defaultTitle, messageTemplate string) Render
 		case "www.youtube.com":
 			msg += " #youtube"
 		default:
-			msg += " #" + sanitizeHashtag(parsed.Hostname())
+			if tag := sanitizeHashtag(parsed.Hostname()); tag != "" {
+				msg += " #" + tag
+			}
 		}
 	}
 
@@ -288,7 +320,10 @@ func ItemToStarlark(item *gofeed.Item) starlark.Value {
 				"length": starlark.String(enc.Length),
 			}))
 	}
-	extensions, _ := go2star.To(item.Extensions)
+	extensions, err := go2star.To(item.Extensions)
+	if err != nil {
+		extensions = starlark.NewDict(0)
+	}
 	return starlarkstruct.FromStringDict(
 		starlarkstruct.Default,
 		starlark.StringDict{

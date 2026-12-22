@@ -3,10 +3,21 @@
     "chat_id": "test",
     "entities": [
       {
-        "length": 28,
-        "offset": 13,
+        "length": 41,
+        "offset": 0,
+        "type": "bold"
+      },
+      {
+        "length": 52,
+        "offset": 45,
         "type": "text_link",
-        "url": "https://example.com/feed.xml"
+        "url": "https://astrophena.name/cs"
+      },
+      {
+        "length": 13,
+        "offset": 100,
+        "type": "text_link",
+        "url": "https://astrophena.name/hello"
       }
     ],
     "link_preview_options": {

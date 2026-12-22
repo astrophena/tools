@@ -50,9 +50,13 @@ func formatDuration(d time.Duration) string {
 		return fmt.Sprintf("%.0f ms", float64(d)/float64(time.Millisecond))
 	}
 	if d < time.Minute {
-		return fmt.Sprintf("%.1f s", d.Seconds())
+		secs := math.Round(d.Seconds()*10) / 10
+		if secs < 60 {
+			return fmt.Sprintf("%.1f s", secs)
+		}
 	}
-	return fmt.Sprintf("%dm %.0fs", int(d.Minutes()), math.Mod(d.Seconds(), 60))
+	totalSecs := int(math.Round(d.Seconds()))
+	return fmt.Sprintf("%dm %ds", totalSecs/60, totalSecs%60)
 }
 
 func formatMilliseconds(value int64) string {

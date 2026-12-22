@@ -20,10 +20,17 @@ import (
 	"io/fs"
 	"net/http"
 	"strconv"
+	"sync"
 
+	"go.astrophena.name/base/filelock"
 	"go.astrophena.name/base/web"
 	"go.astrophena.name/tools/cmd/tgfeed/internal/state"
 	"go.astrophena.name/tools/cmd/tgfeed/internal/stats"
+)
+
+const (
+	maxAdminBodyBytes = 4 << 20
+	maxStatsListLimit = 1000
 )
 
 var (
@@ -38,6 +45,9 @@ type Config struct {
 	StatsStore     *stats.Store
 	ValidateConfig func(ctx context.Context, content string) error
 	IsRunLocked    func() bool
+	// LockRun acquires the run lock for the duration of a state/config write.
+	// Returning nil release with nil error indicates no external lock is used.
+	LockRun func() (release func() error, err error)
 	// StaticHashName defaults to [web.StaticHashName].
 	StaticHashName func(context.Context, string) string
 }
@@ -64,6 +74,7 @@ func Handler(cfg Config) (*http.ServeMux, error) {
 		store:          cfg.Store,
 		validateConfig: cfg.ValidateConfig,
 		isRunLocked:    cfg.IsRunLocked,
+		lockRun:        cfg.LockRun,
 		statsStore:     cfg.StatsStore,
 	}
 	u := &ui{
@@ -116,7 +127,7 @@ func Run(ctx context.Context, cfg Config) error {
 		FrameAncestors:       []string{web.CSPNone},
 		FormAction:           []string{web.CSPSelf},
 		BaseURI:              []string{web.CSPSelf},
-		ObjectSrc:            []string{web.CSPSelf},
+		ObjectSrc:            []string{web.CSPNone},
 		BlockAllMixedContent: true,
 		// Needed to allow inline CSS for CodeMirror editor.
 		StyleSrc: []string{web.CSPSelf, web.CSPUnsafeInline},
@@ -143,10 +154,33 @@ func Run(ctx context.Context, cfg Config) error {
 }
 
 type api struct {
+	writeMu        sync.Mutex
 	store          *state.Store
 	validateConfig func(context.Context, string) error
 	isRunLocked    func() bool
+	lockRun        func() (func() error, error)
 	statsStore     *stats.Store
+}
+
+func (a *api) withWriteLock(target string, fn func() error) error {
+	a.writeMu.Lock()
+	defer a.writeMu.Unlock()
+
+	if a.lockRun != nil {
+		release, err := a.lockRun()
+		if err != nil {
+			if errors.Is(err, filelock.ErrLocked) {
+				return fmt.Errorf("%w: cannot modify %s: run is in progress", errConflict, target)
+			}
+			return fmt.Errorf("acquire run lock: %w", err)
+		}
+		if release != nil {
+			defer release()
+		}
+	} else if a.isRunLocked() {
+		return fmt.Errorf("%w: cannot modify %s: run is in progress", errConflict, target)
+	}
+	return fn()
 }
 
 func (a *api) handleGetConfig(w http.ResponseWriter, r *http.Request) {
@@ -190,20 +224,21 @@ func (a *api) handleGetState(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *api) handlePutState(w http.ResponseWriter, r *http.Request) {
-	if a.isRunLocked() {
-		web.RespondJSONError(w, r, fmt.Errorf("%w: cannot modify state: run is in progress", errConflict))
-		return
-	}
 	content, ok := readBody(w, r)
 	if !ok {
 		return
 	}
-	if err := validateState(content); err != nil {
+	err := a.withWriteLock("state", func() error {
+		if err := validateState(content); err != nil {
+			return err
+		}
+		if err := a.store.SaveStateJSON(r.Context(), content); err != nil {
+			return fmt.Errorf("failed to write state: %v", err)
+		}
+		return nil
+	})
+	if err != nil {
 		web.RespondJSONError(w, r, err)
-		return
-	}
-	if err := a.store.SaveStateJSON(r.Context(), content); err != nil {
-		web.RespondJSONError(w, r, fmt.Errorf("failed to write state: %v", err))
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
@@ -232,8 +267,13 @@ func (a *api) handlePutErrorTemplate(w http.ResponseWriter, r *http.Request) {
 }
 
 func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxAdminBodyBytes)
 	content, err := io.ReadAll(r.Body)
 	if err != nil {
+		if _, tooLarge := errors.AsType[*http.MaxBytesError](err); tooLarge {
+			web.RespondJSONError(w, r, web.StatusErr(http.StatusRequestEntityTooLarge))
+			return nil, false
+		}
 		web.RespondJSONError(w, r, fmt.Errorf("%w: failed to read request body", web.ErrBadRequest))
 		return nil, false
 	}
@@ -241,26 +281,24 @@ func readBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
 }
 
 func (a *api) saveConfig(ctx context.Context, content string) error {
-	if a.isRunLocked() {
-		return fmt.Errorf("%w: cannot modify config: run is in progress", errConflict)
-	}
-	if err := a.validateConfig(ctx, content); err != nil {
-		return fmt.Errorf("%w: %v", errInvalidConfig, err)
-	}
-	if err := a.store.SaveConfig(ctx, content); err != nil {
-		return fmt.Errorf("failed to write config: %v", err)
-	}
-	return nil
+	return a.withWriteLock("config", func() error {
+		if err := a.validateConfig(ctx, content); err != nil {
+			return fmt.Errorf("%w: %v", errInvalidConfig, err)
+		}
+		if err := a.store.SaveConfig(ctx, content); err != nil {
+			return fmt.Errorf("failed to write config: %v", err)
+		}
+		return nil
+	})
 }
 
 func (a *api) saveErrorTemplate(ctx context.Context, content string) error {
-	if a.isRunLocked() {
-		return fmt.Errorf("%w: cannot modify error template: run is in progress", errConflict)
-	}
-	if err := a.store.SaveErrorTemplate(ctx, content); err != nil {
-		return fmt.Errorf("failed to write error template: %v", err)
-	}
-	return nil
+	return a.withWriteLock("error template", func() error {
+		if err := a.store.SaveErrorTemplate(ctx, content); err != nil {
+			return fmt.Errorf("failed to write error template: %v", err)
+		}
+		return nil
+	})
 }
 
 func validateState(content []byte) error {
@@ -281,6 +319,9 @@ func (a *api) handleGetStats(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		web.RespondJSONError(w, r, err)
 		return
+	}
+	if limit > maxStatsListLimit {
+		limit = maxStatsListLimit
 	}
 	beforeStartedAt, err := queryInt64(r, "before_started_at", false)
 	if err != nil {
