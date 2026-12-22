@@ -24,7 +24,7 @@ func TestTracker(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 
-		tr := newTracker(cancel)
+		tr := newTracker(cancel, nil)
 		if tr == nil {
 			t.Fatal("newTracker() = nil, want non-nil")
 		}

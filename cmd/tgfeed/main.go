@@ -558,16 +558,23 @@ func (f *fetcher) edit(ctx context.Context) error {
 }
 
 func (f *fetcher) reenable(ctx context.Context, url string) error {
-	if f.remoteURL == "" {
-		release, err := f.tryLockRun()
-		if err != nil {
-			if errors.Is(err, filelock.ErrLocked) {
-				return fmt.Errorf("%w: lock file exists at %s", errAlreadyRunning, f.runLockPath())
-			}
-			return err
+	if f.remoteURL != "" {
+		err := f.store.ReenableFeed(ctx, url)
+		if errors.Is(err, state.ErrFeedNotFound) {
+			return fmt.Errorf("%q: %w", url, errNoFeed)
 		}
-		defer release()
+		return err
 	}
+
+	release, err := f.tryLockRun()
+	if err != nil {
+		if errors.Is(err, filelock.ErrLocked) {
+			return fmt.Errorf("%w: lock file exists at %s", errAlreadyRunning, f.runLockPath())
+		}
+		return err
+	}
+	defer release()
+
 	if err := f.loadState(ctx); err != nil {
 		return err
 	}

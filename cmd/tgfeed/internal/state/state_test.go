@@ -63,8 +63,9 @@ func TestStoreRemoteErrorPropagation(t *testing.T) {
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/config" {
+			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
-			w.Write([]byte(`{"error":"bad config"}`))
+			w.Write([]byte(`{"code":"bad_request","message":"bad config"}`))
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)

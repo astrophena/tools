@@ -65,7 +65,10 @@ Tgfeed uses the updated date when publication time is absent.
   - config.star holds the feed configuration.
   - state.json tracks fetch status, seen items, and pending deliveries.
   - error.tmpl supplies an optional error notification template.
-  - stats.sqlite3 holds run statistics, also available from /api/stats.
+  - stats.sqlite3 holds run statistics, also available via the Plug RPC admin server.
+
+The admin command serves Plug RPC over HTTP Upgrade/WebSocket at /plug (for purl),
+JSON routes under /api/, and generated schema documentation at /.
 
 Items remain pending until delivery and marking source items read succeed.
 Tgfeed disables feeds after repeated fetch failures.

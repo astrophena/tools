@@ -1,0 +1,313 @@
+// tgfeed administers a tgfeed instance.
+package tgfeed version 1
+
+// Errors groups error types returned by tgfeed admin methods.
+category "Errors"
+
+// AdminError is returned when an administrative operation fails.
+type AdminError
+
+// conflict means a tgfeed run is currently in progress.
+conflict
+  // message describes the lock conflict.
+  message: string
+= AdminError httpStatus 409
+
+// invalidInput means the supplied configuration or state is invalid.
+invalidInput
+  // message describes the validation error.
+  message: string
+= AdminError httpStatus 400
+
+// notFound means the requested feed or run does not exist.
+notFound
+  // message describes the missing resource.
+  message: string
+= AdminError httpStatus 404
+
+// Data model groups types used by the tgfeed admin API.
+category "Data model"
+
+// feedState stores persisted fetch metadata and deduplication entries for a feed.
+feedState
+  // disabled reports whether fetching is paused after repeated failures.
+  disabled: bool
+  // disabledNotifyPending reports whether a disable notification is still unsent.
+  disabledNotifyPending: bool
+  // lastUpdated is the timestamp of the last successful check or update.
+  lastUpdated: time
+  // lastModified is the cached HTTP Last-Modified header value.
+  lastModified: string
+  // etag is the cached HTTP ETag header value.
+  etag: string
+  // errorCount is the number of consecutive fetch failures.
+  errorCount: i64
+  // lastError is the most recent fetch error message.
+  lastError: string
+  // seenItems maps seen item IDs to the time they were recorded.
+  seenItems: map<string, time>
+  // pendingItems maps pending item IDs to the time they were queued.
+  pendingItems: map<string, time>
+  // fetchCount is the cumulative number of successful fetches.
+  fetchCount: i64
+  // fetchFailCount is the cumulative number of failed fetches.
+  fetchFailCount: i64
+= FeedState
+
+// percentileStats stores latency percentiles in milliseconds.
+percentileStats
+  // p50 is the 50th percentile latency in milliseconds.
+  p50: i64
+  // p90 is the 90th percentile latency in milliseconds.
+  p90: i64
+  // p99 is the 99th percentile latency in milliseconds.
+  p99: i64
+  // max is the maximum observed latency in milliseconds.
+  max: i64
+= PercentileStats
+
+// durationStats stores aggregate HTTP phase durations in milliseconds.
+durationStats
+  // count is the number of recorded samples.
+  count: i64
+  // totalMs is the total duration across samples in milliseconds.
+  totalMs: i64
+  // avgMs is the mean duration in milliseconds.
+  avgMs: i64
+  // percentileMs holds latency percentiles in milliseconds.
+  percentileMs: PercentileStats
+= DurationStats
+
+// requestTimingStats stores aggregate HTTP request phase timings.
+requestTimingStats
+  // dns is the DNS lookup phase timing.
+  dns: DurationStats
+  // tcpConnect is the TCP connect phase timing.
+  tcpConnect: DurationStats
+  // tlsHandshake is the TLS handshake phase timing.
+  tlsHandshake: DurationStats
+  // requestWrite is the HTTP request write phase timing.
+  requestWrite: DurationStats
+  // responseWait is the time waiting for response headers.
+  responseWait: DurationStats
+  // timeToFirstByte is the total time to the first response byte.
+  timeToFirstByte: DurationStats
+  // responseBodyRead is the time spent reading the response body.
+  responseBodyRead: DurationStats
+  // total is the end-to-end request duration.
+  total: DurationStats
+= RequestTimingStats
+
+// feedStats stores per-feed metrics recorded during a run.
+feedStats
+  // url is the feed URL.
+  url: string
+  // fetchDurationMs is the total fetch duration in milliseconds.
+  fetchDurationMs: i64
+  // failures is the number of failures recorded for this feed.
+  failures: i64
+  // itemsEnqueued is the number of items enqueued from this feed.
+  itemsEnqueued: i64
+  // retries is the number of retry attempts made for this feed.
+  retries: i64
+  // lastStatusClass is the HTTP status class (200, 300, 400, 500) or 0.
+  lastStatusClass: i64
+= FeedStats
+
+// runSummary holds lightweight overview metrics for a recorded run.
+runSummary
+  // startedAtUnix is the Unix timestamp identifying the run.
+  startedAtUnix: i64
+  // startTime is when the run started.
+  startTime: time
+  // durationMs is the total run duration in milliseconds.
+  durationMs: i64
+  // totalFeeds is the number of feeds configured in the run.
+  totalFeeds: i64
+  // successFeeds is the number of feeds fetched successfully.
+  successFeeds: i64
+  // failedFeeds is the number of feeds that failed.
+  failedFeeds: i64
+  // notModifiedFeeds is the number of feeds returning HTTP 304.
+  notModifiedFeeds: i64
+  // messagesAttempted is the number of Telegram messages attempted.
+  messagesAttempted: i64
+  // messagesSent is the number of Telegram messages sent.
+  messagesSent: i64
+  // messagesFailed is the number of Telegram messages that failed.
+  messagesFailed: i64
+  // fetchRetriesTotal is the total number of feed fetch retries.
+  fetchRetriesTotal: i64
+  // feedsRetriedCount is the number of feeds that required retries.
+  feedsRetriedCount: i64
+  // fetchLatencyMs holds fetch latency percentiles in milliseconds.
+  fetchLatencyMs: PercentileStats
+  // memoryUsage is the heap allocation in bytes at the end of the run.
+  memoryUsage: u64
+= RunSummary
+
+// run holds full metrics for a single tgfeed run.
+run
+  // startedAtUnix is the Unix timestamp identifying the run.
+  startedAtUnix: i64
+  // startTime is when the run started.
+  startTime: time
+  // durationMs is the total run duration in milliseconds.
+  durationMs: i64
+  // totalFeeds is the number of feeds configured in the run.
+  totalFeeds: i64
+  // successFeeds is the number of feeds fetched successfully.
+  successFeeds: i64
+  // failedFeeds is the number of feeds that failed.
+  failedFeeds: i64
+  // notModifiedFeeds is the number of feeds returning HTTP 304.
+  notModifiedFeeds: i64
+  // totalItemsParsed is the total number of feed items parsed.
+  totalItemsParsed: i64
+  // totalFetchTimeMs is the sum of feed fetch durations in milliseconds.
+  totalFetchTimeMs: i64
+  // avgFetchTimeMs is the mean feed fetch duration in milliseconds.
+  avgFetchTimeMs: i64
+  // fetchLatencyMs holds fetch latency percentiles in milliseconds.
+  fetchLatencyMs: PercentileStats
+  // sendLatencyMs holds Telegram send latency percentiles in milliseconds.
+  sendLatencyMs: PercentileStats
+  // requestTiming holds aggregate HTTP request phase timings.
+  requestTiming: RequestTimingStats
+  // http2xxCount is the number of 2xx HTTP responses.
+  http2xxCount: i64
+  // http3xxCount is the number of 3xx HTTP responses.
+  http3xxCount: i64
+  // http4xxCount is the number of 4xx HTTP responses.
+  http4xxCount: i64
+  // http5xxCount is the number of 5xx HTTP responses.
+  http5xxCount: i64
+  // timeoutCount is the number of timed-out feed requests.
+  timeoutCount: i64
+  // networkErrorCount is the number of network errors.
+  networkErrorCount: i64
+  // parseErrorCount is the number of feed parse errors.
+  parseErrorCount: i64
+  // itemsSeenTotal is the number of items skipped because they were already seen.
+  itemsSeenTotal: i64
+  // itemsKeptTotal is the number of items that passed rules.
+  itemsKeptTotal: i64
+  // itemsDedupedTotal is the number of duplicate items dropped within a fetch.
+  itemsDedupedTotal: i64
+  // itemsSkippedOldTotal is the number of items skipped as too old.
+  itemsSkippedOldTotal: i64
+  // itemsFilteredTotal is the number of items filtered out by rules.
+  itemsFilteredTotal: i64
+  // itemsEnqueuedTotal is the number of items enqueued for delivery.
+  itemsEnqueuedTotal: i64
+  // messagesAttempted is the number of Telegram messages attempted.
+  messagesAttempted: i64
+  // messagesSent is the number of Telegram messages sent.
+  messagesSent: i64
+  // messagesFailed is the number of Telegram messages that failed.
+  messagesFailed: i64
+  // messagesFormattingFailed is the number of message formatting errors.
+  messagesFormattingFailed: i64
+  // fetchRetriesTotal is the total number of feed fetch retries.
+  fetchRetriesTotal: i64
+  // feedsRetriedCount is the number of feeds that required retries.
+  feedsRetriedCount: i64
+  // backoffSleepTotalMs is the total backoff sleep duration in milliseconds.
+  backoffSleepTotalMs: i64
+  // specialRateLimitRetries is the number of retries due to special feed rate limits.
+  specialRateLimitRetries: i64
+  // seenItemsEntriesTotal is the total number of tracked seen item entries.
+  seenItemsEntriesTotal: i64
+  // seenItemsPrunedTotal is the number of expired seen entries pruned.
+  seenItemsPrunedTotal: i64
+  // stateBytesWritten is the size of state.json written in bytes.
+  stateBytesWritten: i64
+  // topSlowestFeeds lists the slowest feeds in the run.
+  topSlowestFeeds: list<FeedStats>
+  // topErrorFeeds lists the feeds with the most errors in the run.
+  topErrorFeeds: list<FeedStats>
+  // topNewItemFeeds lists the feeds with the most new items in the run.
+  topNewItemFeeds: list<FeedStats>
+  // memoryUsage is the heap allocation in bytes at the end of the run.
+  memoryUsage: u64
+= Run
+
+// Configuration groups configuration and template operations.
+category "Configuration"
+
+// tgfeed.getConfig returns the current config.star contents.
+tgfeed.getConfig -> string
+  public
+  http GET "/api/config"
+
+// tgfeed.setConfig validates and saves config.star.
+tgfeed.setConfig
+  // content is the Starlark configuration source.
+  content: string
+-> void
+  throws AdminError
+  public
+  http PUT "/api/config"
+
+// tgfeed.getErrorTemplate returns the current error.tmpl contents or the default template.
+tgfeed.getErrorTemplate -> string
+  public
+  http GET "/api/error-template"
+
+// tgfeed.setErrorTemplate saves error.tmpl.
+tgfeed.setErrorTemplate
+  // content is the error notification template text.
+  content: string
+-> void
+  throws AdminError
+  public
+  http PUT "/api/error-template"
+
+// State groups persisted feed state operations.
+category "State"
+
+// tgfeed.getState returns the persisted state for all feeds keyed by feed URL.
+tgfeed.getState -> map<string, FeedState>
+  public
+  http GET "/api/state"
+
+// tgfeed.setState replaces the persisted state for all feeds.
+tgfeed.setState
+  // state maps feed URLs to their persisted state.
+  state: map<string, FeedState>
+-> void
+  throws AdminError
+  public
+  http PUT "/api/state"
+
+// tgfeed.reenableFeed clears failure state and re-enables a disabled feed.
+tgfeed.reenableFeed
+  // url is the feed URL to re-enable.
+  url: string
+-> void
+  throws AdminError
+  public
+  http POST "/api/feeds/reenable"
+
+// Stats groups run statistics queries.
+category "Stats"
+
+// tgfeed.listRuns returns recent run summaries ordered newest first.
+tgfeed.listRuns
+  // limit is the maximum number of runs to return (defaults to 20, capped at 1000).
+  limit: u32?
+  // beforeStartedAt returns runs started strictly before this Unix timestamp.
+  beforeStartedAt: i64?
+-> list<RunSummary>
+  throws AdminError
+  public
+  http GET "/api/stats"
+
+// tgfeed.getRun returns full statistics for a single run.
+tgfeed.getRun
+  // startedAtUnix is the Unix timestamp identifying the run.
+  startedAtUnix: i64
+-> Run
+  throws AdminError
+  public
+  http GET "/api/stats/{startedAtUnix}"

@@ -19,11 +19,12 @@ const idleCheckInterval = 30 * time.Second
 type tracker struct {
 	lastActivity atomic.Int64
 	inFlight     atomic.Int64
+	isActive     func() bool
 	exitIdleTime time.Duration
 	cancel       context.CancelFunc
 }
 
-func newTracker(cancel context.CancelFunc) *tracker {
+func newTracker(cancel context.CancelFunc, isActive func() bool) *tracker {
 	if !isSocketActivated() {
 		return nil
 	}
@@ -32,6 +33,7 @@ func newTracker(cancel context.CancelFunc) *tracker {
 		return nil
 	}
 	t := &tracker{
+		isActive:     isActive,
 		exitIdleTime: exitIdleTime,
 		cancel:       cancel,
 	}
@@ -71,7 +73,8 @@ func (t *tracker) run(ctx context.Context) {
 	for {
 		select {
 		case <-ticker.C:
-			if t.inFlight.Load() == 0 && time.Since(time.Unix(0, t.lastActivity.Load())) > t.exitIdleTime {
+			active := t.inFlight.Load() > 0 || (t.isActive != nil && t.isActive())
+			if !active && time.Since(time.Unix(0, t.lastActivity.Load())) > t.exitIdleTime {
 				t.cancel()
 				return
 			}
