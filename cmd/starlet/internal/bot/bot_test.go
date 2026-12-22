@@ -106,6 +106,121 @@ def on_load():
 	}
 }
 
+func TestWebhookSecurityAndRouting(t *testing.T) {
+	t.Parallel()
+
+	t.Run("empty_secret_fails_closed", func(t *testing.T) {
+		tm := testMux(t)
+		b := bot.New(bot.Opts{
+			Token:      tgToken,
+			HTTPClient: testutil.MockHTTPClient(tm.mux),
+			KVCache:    kvcache.Module(cache.NewMem(t.Context(), time.Minute)),
+			Logger:     slog.New(slog.NewTextHandler(t.Output(), nil)),
+		})
+		if err := b.Load(t.Context(), map[string]string{"bot.star": "def handle(u):\n    pass\n"}); err != nil {
+			t.Fatal(err)
+		}
+		mux := http.NewServeMux()
+		mux.HandleFunc("/telegram", b.HandleTelegramWebhook)
+		_, err := request.Make[request.IgnoreResponse](t.Context(), request.Params{
+			Method:         http.MethodPost,
+			URL:            "/telegram",
+			Body:           json.RawMessage(`{}`),
+			WantStatusCode: http.StatusNotFound,
+			HTTPClient:     testutil.MockHTTPClient(mux),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("unauthorized_blocked_without_forward", func(t *testing.T) {
+		tm := testMux(t)
+		b := testBot(t, tm, map[string]string{
+			"bot.star": `
+load("@starlet//tg.star", "tg")
+load("@starlet//tgbot.star", "tgbot")
+
+bot = tgbot.new(allowed_chats=[123456789])
+
+def secret(message, args):
+    tg.reply(message, "secret")
+
+bot.command("/secret", "Restricted.", secret)
+
+def handle(update):
+    bot.handle(update, fallback=lambda m: tg.reply(m, "fallback"))
+`,
+		})
+		mux := http.NewServeMux()
+		mux.HandleFunc("/telegram", b.HandleTelegramWebhook)
+		_, err := request.Make[request.IgnoreResponse](t.Context(), request.Params{
+			Method: http.MethodPost,
+			URL:    "/telegram",
+			Body: json.RawMessage(`{
+				"message": {
+					"message_id": 1,
+					"chat": {"id": 999999, "type": "private"},
+					"text": "/secret",
+					"entities": [{"type": "bot_command", "offset": 0, "length": 7}]
+				}
+			}`),
+			Headers:    map[string]string{"X-Telegram-Bot-Api-Secret-Token": "test"},
+			HTTPClient: testutil.MockHTTPClient(mux),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range tm.telegramCalls {
+			if c.Method == "sendMessage" {
+				t.Fatalf("unauthorized user triggered sendMessage: %+v", c)
+			}
+		}
+	})
+
+	t.Run("group_command_with_mention_and_args", func(t *testing.T) {
+		tm := testMux(t)
+		b := testBot(t, tm, map[string]string{
+			"bot.star": `
+load("@starlet//tg.star", "tg")
+load("@starlet//tgbot.star", "tgbot")
+
+bot = tgbot.new(allowed_chats=[-100123])
+
+def echo(message, args):
+    tg.reply(message, "echo: " + args)
+
+bot.command("/echo", "Echo.", echo)
+
+def handle(update):
+    bot.handle(update)
+`,
+		})
+		mux := http.NewServeMux()
+		mux.HandleFunc("/telegram", b.HandleTelegramWebhook)
+		_, err := request.Make[request.IgnoreResponse](t.Context(), request.Params{
+			Method: http.MethodPost,
+			URL:    "/telegram",
+			Body: json.RawMessage(`{
+				"message": {
+					"message_id": 2,
+					"chat": {"id": -100123, "type": "supergroup"},
+					"text": "/echo@TestBot hello world",
+					"entities": [{"type": "bot_command", "offset": 0, "length": 13}]
+				}
+			}`),
+			Headers:    map[string]string{"X-Telegram-Bot-Api-Secret-Token": "test"},
+			HTTPClient: testutil.MockHTTPClient(mux),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(tm.telegramCalls) != 1 || !strings.Contains(tm.telegramCalls[0].Args["text"].(string), "echo: hello world") {
+			t.Fatalf("telegramCalls = %+v, want echo reply", tm.telegramCalls)
+		}
+	})
+}
+
 func testBot(t *testing.T, m *mux, files map[string]string) *bot.Bot {
 	t.Helper()
 	b := bot.New(bot.Opts{

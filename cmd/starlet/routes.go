@@ -34,7 +34,11 @@ func (s *server) initRoutes() {
 	s.adminMux = http.NewServeMux()
 
 	s.mux.HandleFunc("/", redirectRoot(documentationURL))
-	s.mux.HandleFunc("POST /telegram", s.bot.HandleTelegramWebhook)
+	s.mux.HandleFunc("POST /telegram", func(w http.ResponseWriter, r *http.Request) {
+		s.inFlight.Add(1)
+		defer s.inFlight.Add(-1)
+		s.bot.HandleTelegramWebhook(w, r)
+	})
 
 	docs := sync.OnceValue(func() string {
 		parser := &markdown.Parser{
