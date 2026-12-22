@@ -11,6 +11,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,6 +26,11 @@ type JSONFile struct {
 	f           *jsonfile.JSONFile[jsonStore]
 	ttl         time.Duration
 	persisted   persistedStats
+
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+	closeErr  error
 
 	gets           atomic.Uint64
 	getHits        atomic.Uint64
@@ -85,19 +92,28 @@ func NewJSONFile(ctx context.Context, path string, ttl time.Duration) (*JSONFile
 		return nil, err
 	}
 
+	evictCtx, cancel := context.WithCancel(ctx)
 	jf := &JSONFile{
 		path:        path,
 		metricsPath: path + ".metrics.json",
 		f:           f,
 		ttl:         ttl,
+		cancel:      cancel,
 	}
 	if persisted, err := loadPersistedStats(jf.metricsPath); err == nil {
 		jf.persisted = persisted
 	} else if !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
+		_, isSyntax := errors.AsType[*json.SyntaxError](err)
+		_, isType := errors.AsType[*json.UnmarshalTypeError](err)
+		if !isSyntax && !isType {
+			cancel()
+			return nil, err
+		}
 	}
 	jf.evictExpired()
-	go evictPeriodically(ctx, ttl, jf.evictExpired)
+	jf.wg.Go(func() {
+		evictPeriodically(evictCtx, ttl, jf.evictExpired)
+	})
 
 	return jf, nil
 }
@@ -122,6 +138,16 @@ func (jf *JSONFile) evictExpired() {
 // Get retrieves the stored value and refreshes its expiration.
 func (jf *JSONFile) Get(key string) ([]byte, error) {
 	jf.gets.Add(1)
+
+	var present bool
+	jf.f.Read(func(js *jsonStore) {
+		_, present = js.Data[key]
+	})
+	if !present {
+		jf.getMisses.Add(1)
+		return nil, nil
+	}
+
 	var (
 		val     []byte
 		hit     bool
@@ -133,30 +159,32 @@ func (jf *JSONFile) Get(key string) ([]byte, error) {
 			return nil
 		}
 
-		hit = true
 		if time.Since(e.LastAccessed) > jf.ttl {
 			delete(js.Data, key)
 			expired = true
 			return nil
 		}
 
+		hit = true
 		e.LastAccessed = time.Now()
 		js.Data[key] = e
-		val = e.Value
+		val = slices.Clone(e.Value)
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
 	if hit {
 		jf.getHits.Add(1)
-	} else {
-		jf.getMisses.Add(1)
+		jf.recordRewrite()
+		return val, nil
 	}
-	if err == nil && expired {
+	jf.getMisses.Add(1)
+	if expired {
 		jf.expired.Add(1)
-	}
-	if err == nil && hit {
 		jf.recordRewrite()
 	}
-	return val, err
+	return nil, nil
 }
 
 // Set stores a value and refreshes its expiration.
@@ -167,7 +195,7 @@ func (jf *JSONFile) Set(key string, val []byte) error {
 			js.Data = make(map[string]entry)
 		}
 		js.Data[key] = entry{
-			Value:        val,
+			Value:        slices.Clone(val),
 			LastAccessed: time.Now(),
 		}
 		return nil
@@ -178,9 +206,14 @@ func (jf *JSONFile) Set(key string, val []byte) error {
 	return err
 }
 
-// Close saves the cumulative cache metrics.
+// Close stops background eviction and saves the cumulative cache metrics.
 func (jf *JSONFile) Close() error {
-	return writePersistedStats(jf.metricsPath, jf.persisted.add(jf.sessionStats()))
+	jf.closeOnce.Do(func() {
+		jf.cancel()
+		jf.wg.Wait()
+		jf.closeErr = writePersistedStats(jf.metricsPath, jf.persisted.add(jf.sessionStats()))
+	})
+	return jf.closeErr
 }
 
 // Stats returns the current cache metrics.
@@ -271,8 +304,12 @@ func writePersistedStats(path string, stats persistedStats) error {
 	defer os.Remove(f.Name())
 
 	_, writeErr := f.Write(b)
+	var syncErr error
+	if writeErr == nil {
+		syncErr = f.Sync()
+	}
 	closeErr := f.Close()
-	if err := errors.Join(writeErr, closeErr); err != nil {
+	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
 		return err
 	}
 	return os.Rename(f.Name(), path)
