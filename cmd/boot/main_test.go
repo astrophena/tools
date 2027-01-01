@@ -200,25 +200,64 @@ func extractRecipe(t *testing.T, root, fixture string) {
 func TestApplySharesLockAcrossEnvironments(t *testing.T) {
 	root := t.TempDir()
 	extractRecipe(t, root, "testdata/dotfiles.txtar")
-	home := t.TempDir()
-	lock, err := acquireLock(rootLockPath(home, root))
-	if err != nil {
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(root, alias); err != nil {
 		t.Fatal(err)
 	}
-	defer lock.Close()
-	for _, runtimeDir := range []string{"", t.TempDir()} {
-		env := &cli.Env{Args: []string{"-C", root, "apply"}, Stdout: new(bytes.Buffer), Stderr: new(bytes.Buffer), Getenv: func(key string) string {
-			switch key {
-			case "HOME":
-				return home
-			case "XDG_RUNTIME_DIR":
-				return runtimeDir
-			}
-			return ""
-		}}
-		if err := cli.Run(cli.WithEnv(t.Context(), env), new(app)); err == nil || !strings.Contains(err.Error(), "already running") {
-			t.Fatalf("with XDG_RUNTIME_DIR=%q: got %v, want locked", runtimeDir, err)
+	home := t.TempDir()
+	otherHome := t.TempDir()
+	stateDir := filepath.Join(otherHome, "state")
+
+	t.Run("locked", func(t *testing.T) {
+		lock, err := acquireLock(root)
+		if err != nil {
+			t.Fatal(err)
 		}
+		defer lock.Close()
+
+		cases := map[string]struct {
+			root, home, runtimeDir, stateDir string
+		}{
+			"default": {root: root, home: home},
+			"xdg":     {root: root, home: home, runtimeDir: t.TempDir(), stateDir: stateDir},
+			"alias":   {root: alias, home: otherHome, stateDir: stateDir},
+		}
+		for name, tc := range cases {
+			t.Run(name, func(t *testing.T) {
+				env := &cli.Env{Args: []string{"-C", tc.root, "apply"}, Stdout: new(bytes.Buffer), Stderr: new(bytes.Buffer), Getenv: func(key string) string {
+					switch key {
+					case "HOME":
+						return tc.home
+					case "XDG_RUNTIME_DIR":
+						return tc.runtimeDir
+					case "XDG_STATE_HOME":
+						return tc.stateDir
+					}
+					return ""
+				}}
+				if err := cli.Run(cli.WithEnv(t.Context(), env), new(app)); err == nil || !strings.Contains(err.Error(), "already running") {
+					t.Fatalf("got %v, want locked", err)
+				}
+			})
+		}
+	})
+
+	// Once the first lock is released, applying the recipe works without
+	// creating a lock file or directory under HOME.
+	env := &cli.Env{Args: []string{"-C", alias, "apply"}, Stdout: new(bytes.Buffer), Stderr: new(bytes.Buffer), Getenv: func(key string) string {
+		if key == "HOME" {
+			return home
+		}
+		return ""
+	}}
+	if err := cli.Run(cli.WithEnv(t.Context(), env), new(app)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(home, ".bashrc")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(home, ".local")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("unexpected state directory: %v", err)
 	}
 }
 

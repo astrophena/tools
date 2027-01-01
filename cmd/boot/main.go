@@ -6,8 +6,6 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -15,9 +13,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"go.astrophena.name/base/cli"
-	"go.astrophena.name/base/filelock"
 	boot "go.astrophena.name/tools/cmd/boot/internal"
 	"go.astrophena.name/tools/cmd/boot/internal/env"
 	"go.astrophena.name/tools/cmd/boot/internal/fetch"
@@ -116,36 +114,34 @@ func (a *app) Run(ctx context.Context) (err error) {
 	case "plan", "check":
 		opts.DryRun = true
 	case "apply":
-		lock, err := acquireLock(rootLockPath(engine.Runtime.Home, engine.Runtime.Root))
+		lock, err := acquireLock(engine.Runtime.Root)
 		if err != nil {
 			return err
 		}
 		defer lock.Close()
+		// Unlock even if a child still holds the descriptor between fork and exec.
+		defer syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
 	default:
 		return fmt.Errorf("%w: no such command %q", cli.ErrInvalidArgs, command)
 	}
 	return engine.Run(ctx, env.Stdout, selection, opts)
 }
 
-func rootLockPath(home, root string) string {
-	sum := sha256.Sum256([]byte(root))
-	name := "boot-" + hex.EncodeToString(sum[:8]) + ".lock"
-	// The same user's cron and login sessions must contend for the same lock.
-	return filepath.Join(home, ".local", "state", "boot", name)
-}
-
-func acquireLock(path string) (*os.File, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+// Lock the directory itself so different environments and paths to the same
+// directory contend for the same lock.
+func acquireLock(root string) (*os.File, error) {
+	lock, err := os.Open(root)
+	if err != nil {
 		return nil, err
 	}
-	lock, err := filelock.Acquire(path)
-	if err == nil {
-		return lock, nil
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		lock.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, errors.New("another boot apply is already running for this recipe")
+		}
+		return nil, err
 	}
-	if errors.Is(err, filelock.ErrLocked) {
-		return nil, errors.New("another boot apply is already running for this recipe")
-	}
-	return nil, err
+	return lock, nil
 }
 
 func interactive(env *cli.Env) bool {
